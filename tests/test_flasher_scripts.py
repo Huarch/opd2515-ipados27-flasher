@@ -7,12 +7,16 @@ import importlib.util
 import io
 import json
 import os
+import plistlib
 import re
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+import uuid
+import zipfile
 import zlib
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -42,6 +46,10 @@ backup = load_module("backup_device.py")
 setup_p17 = load_module("setup_dualboot_p17.py")
 upgrade_p17 = load_module("atomic_upgrade_p17.py")
 rollback = load_module("rollback_factory.py")
+extract_fw = load_module("extract_vendor_fw.py")
+extract_ipsw = load_module("extract_ipsw_ipados27.py")
+extract_esp = load_module("extract_esp_kit.py")
+grow_seed = load_module("grow_data_seed.py")
 
 
 def cp(stdout: str = "", stderr: str = "", rc: int = 0) -> subprocess.CompletedProcess[str]:
@@ -1103,6 +1111,616 @@ class TestRollbackFactory(unittest.TestCase):
             m_run.assert_not_called()
 
 
+def make_tar_bytes(entries: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for name, data in entries.items():
+            ti = tarfile.TarInfo(name=name)
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def make_synthetic_fat32(files: dict[str, bytes], bytes_per_sector: int = 512, sectors_per_cluster: int = 1) -> bytes:
+    """Build a genuine FAT32 filesystem image in pure Python with VFAT LFNs & nested directories."""
+    cluster_size = bytes_per_sector * sectors_per_cluster
+    reserved_sectors = 4
+    num_fats = 2
+    fat_sectors = 4
+    total_clusters = 128
+
+    fat = [0] * ((fat_sectors * bytes_per_sector) // 4)
+    fat[0] = 0x0FFFFFF8
+    fat[1] = 0x0FFFFFFF
+    next_free = [2]
+    cluster_data: dict[int, bytearray] = {}
+
+    def alloc_chain(data: bytes) -> int:
+        if not data:
+            c = next_free[0]
+            next_free[0] += 1
+            fat[c] = 0x0FFFFFFF
+            cluster_data[c] = bytearray(cluster_size)
+            return c
+        n_clusters = (len(data) + cluster_size - 1) // cluster_size
+        first = next_free[0]
+        for i in range(n_clusters):
+            c = next_free[0]
+            next_free[0] += 1
+            chunk = data[i * cluster_size:(i + 1) * cluster_size]
+            buf = bytearray(cluster_size)
+            buf[:len(chunk)] = chunk
+            cluster_data[c] = buf
+            fat[c] = (c + 1) if (i + 1 < n_clusters) else 0x0FFFFFFF
+        return first
+
+    # Build directory tree structure: node = {"dirs": {name: node}, "files": {name: bytes}}
+    root_node: dict = {"dirs": {}, "files": {}}
+    for rel_path, blob in files.items():
+        parts = [p for p in rel_path.strip("/").split("/") if p]
+        cur = root_node
+        for d in parts[:-1]:
+            cur = cur["dirs"].setdefault(d, {"dirs": {}, "files": {}})
+        cur["files"][parts[-1]] = blob
+
+    def encode_lfn_and_short(name: str, short_idx: int, is_dir: bool, first_cluster: int, size: int) -> bytes:
+        # Generate deterministic valid 8.3 alias
+        base_clean = re.sub(r"[^A-Z0-9]", "", name.upper())[:6] or "FILE"
+        short11 = f"{base_clean[:6]}~{short_idx % 9 + 1}".ljust(8)[:8].encode("ascii") + b"BIN"
+        chk = extract_esp._short_name_checksum(short11)
+        out = bytearray()
+        # Split name into 13-char LFN chunks
+        u16 = [ord(ch) for ch in name]
+        if len(u16) % 13 != 0:
+            u16.append(0x0000)
+        while len(u16) % 13 != 0:
+            u16.append(0xFFFF)
+        chunks = [u16[i:i + 13] for i in range(0, len(u16), 13)]
+        for seq_rev in range(len(chunks), 0, -1):
+            codes = chunks[seq_rev - 1]
+            ent = bytearray(32)
+            ent[0] = seq_rev | (0x40 if seq_rev == len(chunks) else 0x00)
+            ent[11] = 0x0F
+            ent[13] = chk
+            positions = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+            for pos, code in zip(positions, codes):
+                struct.pack_into("<H", ent, pos, code)
+            out.extend(ent)
+        s_ent = bytearray(32)
+        s_ent[0:11] = short11
+        s_ent[11] = 0x10 if is_dir else 0x20
+        struct.pack_into("<H", s_ent, 20, (first_cluster >> 16) & 0xFFFF)
+        struct.pack_into("<H", s_ent, 26, first_cluster & 0xFFFF)
+        struct.pack_into("<I", s_ent, 28, 0 if is_dir else size)
+        out.extend(s_ent)
+        return bytes(out)
+
+    def write_dir(node: dict) -> int:
+        raw_dir = bytearray()
+        idx = 0
+        for dname, child in sorted(node["dirs"].items()):
+            c_cluster = write_dir(child)
+            raw_dir.extend(encode_lfn_and_short(dname, idx, True, c_cluster, 0))
+            idx += 1
+        for fname, blob in sorted(node["files"].items()):
+            f_cluster = alloc_chain(blob)
+            raw_dir.extend(encode_lfn_and_short(fname, idx, False, f_cluster, len(blob)))
+            idx += 1
+        return alloc_chain(bytes(raw_dir))
+
+    root_cluster = write_dir(root_node)
+    total_sectors = reserved_sectors + num_fats * fat_sectors + total_clusters * sectors_per_cluster
+    img = bytearray(total_sectors * bytes_per_sector)
+
+    # Boot sector BPB
+    img[0:3] = b"\xeb\x58\x90"
+    img[3:11] = b"OPDFAT32"
+    struct.pack_into("<H", img, 11, bytes_per_sector)
+    img[13] = sectors_per_cluster
+    struct.pack_into("<H", img, 14, reserved_sectors)
+    img[16] = num_fats
+    struct.pack_into("<I", img, 32, total_sectors)
+    struct.pack_into("<I", img, 36, fat_sectors)
+    struct.pack_into("<I", img, 44, root_cluster)
+    img[82:90] = b"FAT32   "
+    img[510:512] = b"\x55\xaa"
+
+    fat_bytes = struct.pack(f"<{len(fat)}I", *fat)
+    for fi in range(num_fats):
+        foff = (reserved_sectors + fi * fat_sectors) * bytes_per_sector
+        img[foff:foff + len(fat_bytes)] = fat_bytes
+
+    data_off = (reserved_sectors + num_fats * fat_sectors) * bytes_per_sector
+    for c, buf in cluster_data.items():
+        off = data_off + (c - 2) * cluster_size
+        img[off:off + cluster_size] = buf
+    return bytes(img)
+
+
+def make_android_boot_v0(kernel: bytes, ramdisk: bytes, page_size: int = 4096) -> bytes:
+    hdr = bytearray(page_size)
+    hdr[0:8] = b"ANDROID!"
+    struct.pack_into("<9I", hdr, 8, len(kernel), 0, len(ramdisk), 0, 0, 0, 0, page_size, 0)
+    k_pad = extract_esp.align_up(len(kernel), page_size)
+    r_pad = extract_esp.align_up(len(ramdisk), page_size)
+    out = bytearray(hdr)
+    out.extend(kernel)
+    out.extend(b"\x00" * (k_pad - len(kernel)))
+    out.extend(ramdisk)
+    out.extend(b"\x00" * (r_pad - len(ramdisk)))
+    return bytes(out)
+
+
+def make_vroot01_header(img_bytes: bytes) -> bytes:
+    blocks = len(img_bytes) // 4096
+    img_sha = hashlib.sha256(img_bytes).digest()
+    tbl = bytearray(blocks * 32)
+    for i in range(blocks):
+        tbl[i * 32:(i + 1) * 32] = hashlib.sha256(img_bytes[i * 4096:(i + 1) * 4096]).digest()
+    tbl_sha = hashlib.sha256(bytes(tbl)).digest()
+    hdr = bytearray(160)
+    hdr[0:8] = b"VROOT01\x00"
+    struct.pack_into("<IIIIQQ", hdr, 8, 1, 160, 4096, 0, len(img_bytes), blocks)
+    hdr[56:88] = img_sha
+    hdr[88:120] = tbl_sha
+    return bytes(hdr)
+
+
+SYNTHETIC_IPADOS_VOL_UUID = "A1B2C3D4-E5F6-4789-ABCD-EF0123456789"
+
+
+def make_synthetic_dbr_seed(logical_gib: int = 2, vol_uuid: str | None = None) -> tuple[bytes, str, str]:
+    c_uuid = uuid.UUID("11223344-5566-7788-99AA-BBCCDDEEFF00")
+    v_uuid = uuid.UUID(vol_uuid or SYNTHETIC_IPADOS_VOL_UUID)
+    p0 = bytearray(4096)
+    p0[32:36] = b"NXSB"
+    struct.pack_into("<I", p0, 36, 4096)
+    struct.pack_into("<Q", p0, 40, (logical_gib * GIB) // 4096)
+    p0[72:88] = c_uuid.bytes
+    p1 = bytearray(4096)
+    p1[32:36] = b"APSB"
+    p1[240:256] = v_uuid.bytes
+    extent_data = bytes(p0) + bytes(p1)
+    blob = (
+        struct.pack("<8sIIQQ", b"DBRDISK1", 1, 4096, logical_gib * GIB, 1)
+        + struct.pack("<QQ", 0, len(extent_data))
+        + extent_data
+    )
+    return blob, str(c_uuid).upper(), str(v_uuid).upper()
+
+
+class TestExtractVendorFw(unittest.TestCase):
+    def test_opdsnsr1_archive_format_and_synthetic_soc0_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "vendor/etc/sensors/config").mkdir(parents=True)
+            (root / "vendor/etc/sensors/sns_reg_config").write_bytes(b"reg_cfg_v1\n")
+            (root / "vendor/etc/sensors/config/a.json").write_bytes(b'{"sensor":"a"}\n')
+            (root / "odm/etc/sensor/config").mkdir(parents=True)
+            (root / "odm/etc/sensor/odm_info.txt").write_bytes(b"opd2515\n")
+            (root / "odm/etc/sensor/config/json_list").write_bytes(b"icm456xx.json\n")
+            (root / "mnt/vendor/persist/sensors/registry/registry").mkdir(parents=True)
+            (root / "mnt/vendor/persist/sensors/registry/sns_reg_version").write_bytes(b"1\n")
+            (root / "mnt/vendor/persist/sensors/registry/parsed_file_list.csv").write_bytes(b"a,1\n")
+            (root / "mnt/vendor/persist/sensors/registry/registry/icm456xx.reg").write_bytes(b"CAL=OK\n")
+
+            blob, meta = extract_fw.pack_sensors_registry(root)
+            self.assertEqual(meta["magic"], "OPDSNSR1")
+            self.assertEqual(meta["total_bytes"], len(blob))
+            # 6 synthetic soc0 + 2 vendor + 2 odm + 2 regroot + 1 registry = 13 entries
+            self.assertEqual(meta["entry_count"], 13)
+            # Verify soc_id=727 fallback payload is intact inside archive
+            self.assertIn(b"socinfo/soc_id", blob)
+            self.assertIn(b"727\n", blob)
+
+    def test_mocked_adb_build_mode_extracts_all_blobs_and_manifest(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "fw_out"
+            vendor_tar = make_tar_bytes({
+                "sensors/sns_reg_config": b"cfg\n",
+                "sensors/config/base.json": b"{}\n",
+            })
+            odm_tar = make_tar_bytes({
+                "sensor/config/json_list": b"icm.json\n",
+                "sensor/board.txt": b"opd2515\n",
+            })
+            persist_tar = make_tar_bytes({
+                "registry/sns_reg_version": b"2\n",
+                "registry/parsed_file_list.csv": b"f,1\n",
+                "registry/registry/icm456xx": b"cal_data\n",
+            })
+            remote_blobs = {
+                "/vendor/firmware/vpu40_1v.mbn": b"ELF_VPU40_TEST" * 16,
+                "/vendor/firmware/gen80900_gmu.bin": b"GMU_TEST" * 8,
+                "/vendor/firmware/gen80900_sqe.fw": b"SQE_TEST" * 8,
+                "/vendor/firmware/gen80900_zap.mbn": b"ZAP_TEST" * 8,
+                "/odm/etc/wifi/wcn7750/bdwlan.elf": b"BDF_TEST" * 8,
+                "/odm/etc/wifi/wcn7750/regdb.bin": b"REGDB_TEST" * 8,
+                "/vendor/bt_firmware/image/ornbtfw10.mbn": b"BT_MBN_TEST" * 8,
+            }
+
+            def fake_run(cmd, **kwargs):
+                is_bytes = not kwargs.get("text", False)
+                if "get-state" in cmd:
+                    return cp("device\n")
+                if "getprop" in cmd:
+                    return cp(("OPD2515" if cmd[-1] == "ro.product.model" else "OP6548L1") + "\n")
+                s = cmd[-1]
+                if "su -c id" in s:
+                    return cp("uid=0(root)\n")
+                if "for p in" in s:
+                    for path in remote_blobs:
+                        if path in s:
+                            return cp(path + "\n")
+                    return cp("")
+                if is_bytes:
+                    if "/sys/devices/soc0/soc_id" in s:
+                        return subprocess.CompletedProcess(cmd, 0, b"727\n", b"")
+                    if "/sys/devices/soc0/" in s:
+                        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+                    if "-C /vendor/etc sensors" in s:
+                        return subprocess.CompletedProcess(cmd, 0, vendor_tar, b"")
+                    if "-C /odm/etc sensor" in s:
+                        return subprocess.CompletedProcess(cmd, 0, odm_tar, b"")
+                    if "-C /mnt/vendor/persist/sensors registry" in s:
+                        return subprocess.CompletedProcess(cmd, 0, persist_tar, b"")
+                    for path, data in remote_blobs.items():
+                        if path in s:
+                            return subprocess.CompletedProcess(cmd, 0, data, b"")
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"not found")
+                return cp("")
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run):
+                code, rep = extract_fw.run_extract(out_dir=out_dir, mode="build", serial="SER_FW")
+
+            self.assertEqual(code, extract_fw.EXIT_OK, rep)
+            self.assertTrue(rep["ok"])
+            self.assertTrue((out_dir / "SHA256SUMS.txt").is_file())
+            self.assertTrue((out_dir / "manifest.json").is_file())
+            self.assertTrue((out_dir / "sensors-registry" / "sensors_registry.bin").is_file())
+            self.assertIn("gpu-firmware/gen80900_gmu.bin", rep["files"])
+            self.assertIn("wifi-bdf/bdwlan.elf", rep["files"])
+            self.assertIn("video-firmware/vpu40_1v.mbn", rep["files"])
+            self.assertIn("bt-firmware/ornbtfw10.mbn", rep["files"])
+
+    def test_rejects_non_opd2515_and_unsafe_tar_traversal(self):
+        with tempfile.TemporaryDirectory() as td:
+            def fake_bad_dev(cmd, **kwargs):
+                if "get-state" in cmd:
+                    return cp("device\n")
+                if "getprop" in cmd:
+                    return cp(("OPD2516" if cmd[-1] == "ro.product.model" else "OP6548L2") + "\n")
+                return cp("")
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_bad_dev):
+                code, _ = extract_fw.run_extract(out_dir=Path(td) / "out", mode="runtime")
+            self.assertEqual(code, extract_fw.EXIT_SAFETY)
+
+            evil_tar = make_tar_bytes({"../../evil.txt": b"pwn"})
+            with self.assertRaises(PermissionError):
+                extract_fw.safe_extract_tar_bytes(evil_tar, Path(td) / "safe_dst")
+
+    def test_dry_run_json_zero_adb_calls(self):
+        with tempfile.TemporaryDirectory() as td:
+            buf = io.StringIO()
+            with mock.patch.object(subprocess, "run") as m_run, redirect_stdout(buf):
+                rc = extract_fw.main(["--out", str(Path(td) / "out"), "--mode", "build", "--dry-run", "--json"])
+            self.assertEqual(rc, 0)
+            m_run.assert_not_called()
+            self.assertTrue(json.loads(buf.getvalue())["dry_run"])
+
+
+class TestExtractIpswIpados27(unittest.TestCase):
+    def test_inspect_ipsw_validates_build_detects_aea_and_extracts(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ipsw_p = base / "test_24A446.ipsw"
+            manifest = {
+                "ProductVersion": "27.0.1",
+                "ProductBuildVersion": "24A446",
+                "SupportedProductTypes": ["iPad16,1"],
+                "BuildIdentities": [{
+                    "Manifest": {
+                        "KernelCache": {"Info": {"Path": "kernelcache.release.ipad16"}},
+                        "DeviceTree": {"Info": {"Path": "Firmware/all_flash/DeviceTree.j410ap.im4p"}},
+                        "StaticTrustCache": {"Info": {"Path": "Firmware/043-68950-668.dmg.trustcache"}},
+                        "OS": {"Info": {"Path": "043-68950-668.dmg.aea"}},
+                        "Cryptex1,SystemOS": {"Info": {"Path": "043-69086-713.dmg.aea"}},
+                    }
+                }],
+            }
+            with zipfile.ZipFile(ipsw_p, "w") as zf:
+                zf.writestr("BuildManifest.plist", plistlib.dumps(manifest))
+                zf.writestr("kernelcache.release.ipad16", b"IM4P_KERNEL")
+                zf.writestr("Firmware/all_flash/DeviceTree.j410ap.im4p", b"IM4P_DT")
+                zf.writestr("Firmware/043-68950-668.dmg.trustcache", b"TC_BLOB")
+                zf.writestr("043-68950-668.dmg.aea", b"AEA1_OS_ENC")
+                zf.writestr("043-69086-713.dmg.aea", b"AEA1_SYSOS_ENC")
+
+            # Build mismatch hard refusal
+            c_bad, _ = extract_ipsw.inspect_ipsw(ipsw_p, expected_build="99Z999")
+            self.assertEqual(c_bad, extract_ipsw.EXIT_SAFETY)
+
+            # Matching build + extract
+            out_dir = base / "extracted"
+            c_ok, rep = extract_ipsw.inspect_ipsw(ipsw_p, expected_build="24A446", out_dir=out_dir, extract=True)
+            self.assertEqual(c_ok, extract_ipsw.EXIT_OK, rep)
+            self.assertEqual(len(rep["needs_aea_decryption"]), 2)
+            self.assertTrue((out_dir / "SHA256SUMS.txt").is_file())
+            self.assertTrue((out_dir / "kernelcache.release.ipad16").is_file())
+
+    def test_build_shngroot_v2_header_vroot_and_sha_mismatch(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            dec_dir = base / "decrypted"
+            vr_dir = base / "vroot"
+            dec_dir.mkdir()
+            (vr_dir / "OS").mkdir(parents=True)
+            (vr_dir / "SystemOS").mkdir(parents=True)
+
+            os_img = b"\x11" * (4 * 4096)
+            sysos_img = b"\x22" * (3 * 4096)
+            (dec_dir / "043-68950-668.dmg").write_bytes(os_img)
+            (dec_dir / "043-69086-713.dmg").write_bytes(sysos_img)
+            (vr_dir / "OS" / "manifest.header.bin").write_bytes(make_vroot01_header(os_img))
+            (vr_dir / "SystemOS" / "manifest.header.bin").write_bytes(make_vroot01_header(sysos_img))
+
+            # Refuse /dev/ output target
+            c_dev, _ = extract_ipsw.build_shngroot(dec_dir, vr_dir, Path("/dev/sda"))
+            self.assertEqual(c_dev, extract_ipsw.EXIT_SAFETY)
+
+            out_img = base / "shngroot-24A446.img"
+            c_dry, r_dry = extract_ipsw.build_shngroot(dec_dir, vr_dir, out_img, dry_run=True)
+            self.assertEqual(c_dry, extract_ipsw.EXIT_OK, r_dry)
+            self.assertFalse(out_img.exists())
+
+            c_ok, rep = extract_ipsw.build_shngroot(dec_dir, vr_dir, out_img)
+            self.assertEqual(c_ok, extract_ipsw.EXIT_OK, rep)
+            raw = out_img.read_bytes()
+            self.assertEqual(raw[0:8], b"SHNGROOT")
+            ver, nrows, total_b = struct.unpack_from("<IIQ", raw, 8)
+            self.assertEqual((ver, nrows, total_b), (2, 4, len(raw)))
+            self.assertEqual(raw[4064:4096], hashlib.sha256(raw[:4064]).digest())
+            self.assertEqual(hashlib.sha256(raw[:4096]).hexdigest(), rep["manifest_sha256"])
+
+            # Corrupt 1 byte in OS image -> must fail EXIT_INTEGRITY (4)
+            bad_os = bytearray(os_img)
+            bad_os[100] ^= 0x01
+            (dec_dir / "043-68950-668.dmg").write_bytes(bytes(bad_os))
+            c_bad, _ = extract_ipsw.build_shngroot(dec_dir, vr_dir, base / "bad.img")
+            self.assertEqual(c_bad, extract_ipsw.EXIT_INTEGRITY)
+            self.assertFalse((base / "bad.img.part").exists())
+
+
+class TestExtractEspKit(unittest.TestCase):
+    def _make_boot_img(self, base: Path, bytes_per_sector: int = 512) -> tuple[Path, dict[str, bytes]]:
+        fat_files = {
+            "EFI/UniXNU/Drivers/DarwinBoot.efi": b"MZ_DARWINBOOT_" * 40,
+            "EFI/UniXNU/Payloads/kernel.macho": b"FEEDFACF_MACH_" * 120,
+            "EFI/UniXNU/Payloads/kernel.macho.adt": b"ADT_BLOB_" * 30,
+            "EFI/UniXNU/Payloads/kernel.macho.gpuaddon": b"GPU_ADDON_" * 90,
+            "EFI/UniXNU/Payloads/kernel.macho.trustcache": b"TRUSTCACHE_" * 25,
+            "EFI/UniXNU/Payloads/kernel.macho.vroot": b"VROOT_BLOB_" * 20,
+            "EFI/UniXNU/Payloads/scratch-data.img": b"DBRDISK1_SCR_" * 30,
+        }
+        unixnu_efi = b"MZ_UNIXNU_EFI_" * 50
+        fat_img = make_synthetic_fat32(fat_files, bytes_per_sector=bytes_per_sector)
+        boot_bytes = make_android_boot_v0(unixnu_efi, fat_img, page_size=4096)
+        p = base / f"boot_{bytes_per_sector}.img"
+        p.write_bytes(boot_bytes)
+        return p, {**fat_files, "UniXNU.efi": unixnu_efi}
+
+    def test_extract_full_kit_512b_and_4096b_fat32_compatible_with_setup_p17(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            for bps in (512, 4096):
+                boot_p, expected = self._make_boot_img(base, bytes_per_sector=bps)
+                out_dir = base / f"full_{bps}"
+                code, rep = extract_esp.run_extract_esp_kit(boot_p, out_dir, mode="full-kit")
+                self.assertEqual(code, extract_esp.EXIT_OK, rep)
+                self.assertEqual((out_dir / "UniXNU.efi").read_bytes(), expected["UniXNU.efi"])
+                self.assertEqual((out_dir / "DarwinBoot.efi").read_bytes(), expected["EFI/UniXNU/Drivers/DarwinBoot.efi"])
+                self.assertEqual((out_dir / "kernel-stable.macho.gpuaddon").read_bytes(), expected["EFI/UniXNU/Payloads/kernel.macho.gpuaddon"])
+                self.assertTrue((out_dir / "SHA256SUMS.txt").is_file())
+                # Direct compatibility with setup_dualboot_p17.resolve_payload_kit!
+                ok, msg, kit = setup_p17.resolve_payload_kit(out_dir)
+                self.assertTrue(ok, msg)
+                self.assertIn("kernel-stable.macho.vroot", kit)
+
+    def test_extract_upgrade_5_passes_atomic_upgrade_validator(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            boot_p, _ = self._make_boot_img(base, bytes_per_sector=4096)
+            out_dir = base / "upg5"
+            code, rep = extract_esp.run_extract_esp_kit(boot_p, out_dir, mode="upgrade-5")
+            self.assertEqual(code, extract_esp.EXIT_OK, rep)
+            self.assertEqual(len(rep["files"]), 5)
+            # Direct compatibility with atomic_upgrade_p17.validate_upgrade_dir!
+            v_code, v_msg, meta = upgrade_p17.validate_upgrade_dir(out_dir, slot="stable")
+            self.assertEqual(v_code, upgrade_p17.EXIT_OK, v_msg)
+            self.assertEqual(len(meta), 5)
+
+    def test_rejects_boot_guard_and_10bit_toml(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            boot_p, _ = self._make_boot_img(base)
+            bad_toml = base / "bad.toml"
+            bad_toml.write_text(
+                TEMPLATE_TOML.read_text(encoding="utf-8").replace('default = "ipados-stable"', 'default = "ipados-stable"\nfallback = "ipados-stable"'),
+                encoding="utf-8",
+            )
+            code, rep = extract_esp.run_extract_esp_kit(boot_p, base / "out", unixnu_toml_override=bad_toml)
+            self.assertEqual(code, extract_esp.EXIT_SAFETY, rep)
+            self.assertIn("Boot Guard", rep["error"])
+
+
+class TestGrowDataSeed(unittest.TestCase):
+    def test_inspect_and_min_unixnu_formula_parity(self):
+        for g in (64, 96, 128, 306):
+            self.assertEqual(grow_seed.min_unixnu_bytes(g * GIB), preflight.min_unixnu_bytes(g))
+
+        with tempfile.TemporaryDirectory() as td:
+            blob, c_uuid, v_uuid = make_synthetic_dbr_seed(logical_gib=2)
+            seed_p = Path(td) / "data-ram2g.dbr"
+            seed_p.write_bytes(blob)
+            code, rep = grow_seed.inspect_seed(seed_p)
+            self.assertEqual(code, grow_seed.EXIT_OK, rep)
+            self.assertEqual(rep["logical_gib"], 2)
+            self.assertEqual(rep["container_uuid"], c_uuid)
+            self.assertEqual(rep["volume_uuids"], [v_uuid])
+
+    def test_grow_dry_run_128g_and_306g_and_safety_refusals(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            blob, _, _ = make_synthetic_dbr_seed(logical_gib=2)
+            seed_p = base / "data-ram2g.dbr"
+            seed_p.write_bytes(blob)
+
+            c128, r128 = grow_seed.grow_seed(seed_p, base / "data-128g.dbr", gib=128, dry_run=True)
+            self.assertEqual(c128, grow_seed.EXIT_OK, r128)
+            self.assertEqual(r128["recommended_p16_gib"], 150)
+
+            c306, r306 = grow_seed.grow_seed(seed_p, base / "data-306g.dbr", gib=306, dry_run=True)
+            self.assertEqual(c306, grow_seed.EXIT_OK, r306)
+            self.assertEqual(r306["recommended_p16_gib"], 328)
+
+            # Refuse shrinking (306 GiB -> 128 GiB)
+            blob306, _, _ = make_synthetic_dbr_seed(logical_gib=306)
+            seed306 = base / "data-306g-in.dbr"
+            seed306.write_bytes(blob306)
+            c_shr, _ = grow_seed.grow_seed(seed306, base / "out.dbr", gib=128, dry_run=True)
+            self.assertEqual(c_shr, grow_seed.EXIT_SAFETY)
+
+            # Refuse overwriting existing output
+            existing = base / "exists.dbr"
+            existing.write_bytes(b"existing")
+            c_ov, _ = grow_seed.grow_seed(seed_p, existing, gib=128, dry_run=True)
+            self.assertEqual(c_ov, grow_seed.EXIT_SAFETY)
+
+            # Refuse /dev/ output
+            c_dev, _ = grow_seed.grow_seed(seed_p, Path("/dev/disk9"), gib=128, dry_run=True)
+            self.assertEqual(c_dev, grow_seed.EXIT_SAFETY)
+
+    def test_dbr_pack_roundtrip_and_shngseed2(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            raw_p = base / "tiny.raw"
+            p0 = bytearray(4096)
+            p0[32:36] = b"NXSB"
+            p0[72:88] = uuid.UUID("11223344-5566-7788-99AA-BBCCDDEEFF00").bytes
+            p2 = bytearray(4096)
+            p2[32:36] = b"APSB"
+            p2[240:256] = uuid.UUID(SYNTHETIC_IPADOS_VOL_UUID).bytes
+            raw_p.write_bytes(bytes(p0) + bytes(4096) + bytes(p2) + bytes(4096))
+
+            out_p = base / "packed.dbr"
+            meta = grow_seed.dbr_pack(raw_p, out_p)
+            self.assertEqual(meta["bytes"], 16384)
+            self.assertEqual(meta["volume_uuids"], [SYNTHETIC_IPADOS_VOL_UUID])
+            logical, extents = grow_seed.dbr_regions(out_p.read_bytes())
+            self.assertEqual(logical, 16384)
+            self.assertEqual(len(extents), 2)
+            self.assertEqual(len(grow_seed.seed_identity(logical, extents)), 64)
+
+    def _run_mocked_live_grow(
+        self,
+        base: Path,
+        base_vol_uuid: str,
+        grown_vol_uuids: list[str],
+        expected_uuid: str = "",
+        target_gib: int = 4,
+    ) -> tuple[int, dict, Path]:
+        blob, c_uuid, _ = make_synthetic_dbr_seed(logical_gib=2, vol_uuid=base_vol_uuid)
+        seed_p = base / "data-ram2g.dbr"
+        seed_p.write_bytes(blob)
+        out_p = base / f"data-{target_gib}g.dbr"
+
+        attached_plist = plistlib.dumps({
+            "system-entities": [
+                {"dev-entry": "/dev/disk99", "content-hint": "GUID_partition_scheme"},
+                {"dev-entry": "/dev/disk100", "content-hint": "EF57347C-0000-11AA-AA11-00306543ECAC"},
+            ]
+        }).decode("utf-8")
+
+        def fake_run_tool(*args):
+            if args[0] == "hdiutil":
+                raw_path = Path(args[-1])
+                # Simulate APFS resizeContainer updating NXSB block count in header
+                with raw_path.open("r+b") as fh:
+                    hdr = bytearray(fh.read(4096))
+                    struct.pack_into("<Q", hdr, 40, (target_gib * GIB) // 4096)
+                    fh.seek(0)
+                    fh.write(hdr)
+                return attached_plist
+            return ""
+
+        def fake_dbr_pack(raw_path: Path, dst: Path) -> dict:
+            dst.write_bytes(b"PACKED_GROWN_DBR")
+            return {
+                "bytes": target_gib * GIB,
+                "sha256": "c" * 64,
+                "encoded_bytes": 16,
+                "encoded_sha256": sha256_b(b"PACKED_GROWN_DBR"),
+                "container_uuid": c_uuid,
+                "volume_uuids": grown_vol_uuids,
+                "packed": True,
+            }
+
+        with (
+            mock.patch.object(grow_seed.platform, "system", return_value="Darwin"),
+            mock.patch.object(grow_seed, "_run_tool", side_effect=fake_run_tool),
+            mock.patch.object(grow_seed, "_wait_for_container", return_value="disk100"),
+            mock.patch.object(grow_seed.subprocess, "run", return_value=cp("")),
+            mock.patch.object(grow_seed, "dbr_pack", side_effect=fake_dbr_pack),
+        ):
+            code, rep = grow_seed.grow_seed(
+                base_path=seed_p,
+                output_path=out_p,
+                gib=target_gib,
+                expected_uuid=expected_uuid,
+                dry_run=False,
+            )
+        return code, rep, out_p
+
+    def test_grow_default_auto_preserves_ipados27_volume_uuid(self):
+        with tempfile.TemporaryDirectory() as td:
+            ipados_uuid = "A1B2C3D4-E5F6-4789-ABCD-EF0123456789"
+            code, rep, out_p = self._run_mocked_live_grow(
+                Path(td),
+                base_vol_uuid=ipados_uuid,
+                grown_vol_uuids=[ipados_uuid],
+                expected_uuid="",
+            )
+            self.assertEqual(code, grow_seed.EXIT_OK, rep)
+            self.assertTrue(out_p.is_file())
+            self.assertEqual(rep["volume_uuids"], [ipados_uuid])
+
+    def test_grow_auto_preserve_fails_and_unlinks_if_volume_uuid_changes(self):
+        with tempfile.TemporaryDirectory() as td:
+            code, rep, out_p = self._run_mocked_live_grow(
+                Path(td),
+                base_vol_uuid="A1B2C3D4-E5F6-4789-ABCD-EF0123456789",
+                grown_vol_uuids=["DEADBEEF-0000-4000-8000-000000000001"],
+                expected_uuid="",
+            )
+            self.assertEqual(code, grow_seed.EXIT_INTEGRITY, rep)
+            self.assertIn("preservation failed", rep["error"])
+            self.assertFalse(out_p.exists())
+
+    def test_grow_explicit_expected_uuid_mismatch_fails_and_unlinks(self):
+        with tempfile.TemporaryDirectory() as td:
+            ipados_uuid = "A1B2C3D4-E5F6-4789-ABCD-EF0123456789"
+            code, rep, out_p = self._run_mocked_live_grow(
+                Path(td),
+                base_vol_uuid=ipados_uuid,
+                grown_vol_uuids=[ipados_uuid],
+                expected_uuid="5D3CFD95-EC1B-400C-9CB9-58D9ADC72197",
+            )
+            self.assertEqual(code, grow_seed.EXIT_INTEGRITY, rep)
+            self.assertIn("UUID mismatch", rep["error"])
+            self.assertFalse(out_p.exists())
+
+
 class TestSkillPackageHygiene(unittest.TestCase):
     def test_all_scripts_executable_and_no_forbidden_leaks(self):
         expected_scripts = [
@@ -1111,13 +1729,17 @@ class TestSkillPackageHygiene(unittest.TestCase):
             "setup_dualboot_p17.py",
             "atomic_upgrade_p17.py",
             "rollback_factory.py",
+            "extract_vendor_fw.py",
+            "extract_ipsw_ipados27.py",
+            "extract_esp_kit.py",
+            "grow_data_seed.py",
         ]
         for name in expected_scripts:
             sp = SCRIPTS_DIR / name
             self.assertTrue(sp.is_file(), f"Missing script {name}")
             self.assertTrue(os.access(sp, os.X_OK), f"Script not executable: {sp}")
 
-        # Hygiene check across entire repo (no private LAN IPs, local user home paths, or token files)
+        # Hygiene check across entire repo (no binary files, no private LAN IPs, no local user home paths)
         forbidden_patterns = [
             re.compile(r"\b192\.168\.\d+\.\d+\b"),
             re.compile(r"\b10\.\d+\.\d+\.\d+\b"),
@@ -1127,9 +1749,11 @@ class TestSkillPackageHygiene(unittest.TestCase):
         for path in REPO_ROOT.rglob("*"):
             if not path.is_file() or "__pycache__" in path.parts or ".git" in path.parts:
                 continue
+            raw = path.read_bytes()
+            self.assertNotIn(b"\x00", raw, f"Unexpected binary file in repo: {path}")
             if path.resolve() == Path(__file__).resolve():
                 continue
-            text = path.read_text(encoding="utf-8", errors="ignore")
+            text = raw.decode("utf-8", errors="ignore")
             for pat in forbidden_patterns:
                 self.assertIsNone(pat.search(text), f"Forbidden leak {pat.pattern!r} in {path}")
 

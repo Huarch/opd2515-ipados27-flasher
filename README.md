@@ -135,9 +135,35 @@ Copy `skills/opd2515-ipados27-flasher/` into your agent's skills directory:
 
 ---
 
-## Four Workflows / 四大核心工作流
+## Five Workflows / 五大核心工作流
 
-All 5 scripts support `--dry-run`, `--serial <adb-serial>`, `--json`, and strict exit codes (`0` OK, `1` runtime/ADB error, `2` usage/input error, `3` safety-gate refusal, `4` integrity verification failure).
+All 9 scripts use Python 3 stdlib only (`0` third-party deps) and support `--dry-run`, `--json`, (for ADB scripts) `--serial <adb-serial>`, and strict exit codes (`0` OK, `1` runtime/ADB error, `2` usage/input error, `3` safety-gate refusal, `4` integrity verification failure).
+
+### 0. Local Asset Extraction & Kit Staging (0→1) / 本地资产提取与刷机包准备
+
+本仓库**不包含任何 Apple / OPPO / Qualcomm 专有二进制资产**；使用以下 4 个零依赖脚本从**你自己的设备**和**本地官方 IPSW**完成提取与解包（详见 [asset-extraction.md](./skills/opd2515-ipados27-flasher/references/asset-extraction.md)）：
+
+```bash
+SCRIPTS="skills/opd2515-ipados27-flasher/scripts"
+
+# 0a. Read-only extract YOUR OWN OPD2515 Android 16 firmware + pack OPDSNSR1 sensors_registry.bin
+python3 "$SCRIPTS/extract_vendor_fw.py" --mode build --out ./vendor-fw-build --dry-run
+python3 "$SCRIPTS/extract_vendor_fw.py" --mode build --out ./vendor-fw-build
+
+# 0b. Inspect local Apple iPadOS 27 (24A446) IPSW & build deterministic SHNGROOT v2 for p16
+python3 "$SCRIPTS/extract_ipsw_ipados27.py" --mode inspect-ipsw --ipsw ./iPadOS_27.0.1_24A446.ipsw --json
+python3 "$SCRIPTS/extract_ipsw_ipados27.py" --mode build-shngroot \
+  --decrypted-dir ./ipsw-decrypted --vroot-dir ./verified-root-24A446 \
+  --out ./shngroot-opd2515-24A446.img
+
+# 0c. Inspect or grow blank DBRDISK1 SHNGDATA sparse seed (64/96/128 GiB for 256G; 306 GiB for 512G)
+python3 "$SCRIPTS/grow_data_seed.py" --mode inspect --base ./data-ram2g.dbr --json
+python3 "$SCRIPTS/grow_data_seed.py" --mode grow --base ./data-ram2g.dbr --out ./data-128g.dbr --gib 128 --dry-run
+
+# 0d. Pure-Python Android Boot v0 + FAT32 unpacker (no mtools/hdiutil) -> full-kit or 5-file upgrade-5
+python3 "$SCRIPTS/extract_esp_kit.py" --boot-img ./out/opd2515-ipados27.img --mode full-kit --out ./local-ipados27-kit
+python3 "$SCRIPTS/extract_esp_kit.py" --boot-img ./out/opd2515-ipados27.img --mode upgrade-5 --out ./esp-update
+```
 
 ### 1. First-Time Lossless Dual-Boot Install / 首次无损脱线双系统部署
 

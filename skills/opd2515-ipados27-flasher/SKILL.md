@@ -1,11 +1,13 @@
 ---
 name: opd2515-ipados27-flasher
 description: >-
-  Guides safe, lossless Android and iPadOS 27 untethered dual-boot installation,
-  5-second atomic p17 kernel upgrades, 1-minute factory rollback, and boot troubleshooting
-  on OPPO Pad Mini (OPD2515 / OP6548L1). Use when the user asks to preflight, back up,
-  create p17 unixnu_esp, flash or upgrade iPadOS 27 kernels, roll back dual-boot, or
-  diagnose GBL/SuperFb/UniXNU boot issues on OPD2515.
+  Guides local zero-binary asset extraction (own-device Android firmware, user-supplied
+  iPadOS 27 IPSW / SHNGROOT v2, DBRDISK1 Data seeds, Boot v0 ESP kits), safe lossless
+  Android and iPadOS 27 untethered dual-boot installation, 5-second atomic p17 kernel
+  upgrades, 1-minute factory rollback, and boot troubleshooting on OPPO Pad Mini
+  (OPD2515 / OP6548L1). Use when the user asks to extract firmware or IPSW assets,
+  preflight, back up, create p17 unixnu_esp, flash or upgrade iPadOS 27 kernels, roll
+  back dual-boot, or diagnose GBL/SuperFb/UniXNU boot issues on OPD2515.
 ---
 
 # OPPO Pad Mini (OPD2515) iPadOS 27 Dual-Boot Flasher
@@ -22,7 +24,36 @@ Read [safety-redlines.md](./references/safety-redlines.md) before running any mu
 - **iPadOS 27 `unixnu.toml` rules**: Omit macOS Boot Guard keys (`fallback`, `max_failures`, `boot_guard_platform`), keep `[ui] scale = 4`, keep `fb-bgra=1` and `tu-cb=0`, omit `fb-10bit=1` unless explicitly requested with `--allow-10bit`, and keep `args` under 1020 bytes. See [unixnu.toml.template](./resources/unixnu.toml.template).
 - **Per-device identity**: Generate a fresh CSPRNG 64-byte `DRID v2` `IDENTITY.BIN` per device; never reuse another device's `IDENTITY.BIN` or ECID.
 
-All scripts accept `--dry-run`, `--serial <adb-serial>`, and `--json`. Exit codes: `0` pass, `1` runtime/ADB failure, `2` invalid arguments/local input, `3` safety-gate refusal, `4` integrity/readback verification failure.
+All scripts accept `--dry-run`, `--json`, and (for ADB scripts) `--serial <adb-serial>`. Exit codes: `0` pass, `1` runtime/ADB failure, `2` invalid arguments/local input, `3` safety-gate refusal, `4` integrity/readback verification failure.
+
+---
+
+## Workflow 0: Local Asset Extraction & Kit Staging (0→1)
+
+Zero Apple, OPPO, or Qualcomm binaries are stored in this skill. Use these four host/read-only-ADB scripts to extract assets from **your own device** and **your own official Apple IPSW** (full details in [references/asset-extraction.md](./references/asset-extraction.md)):
+
+1. **Extract own-device Android 16 firmware & `OPDSNSR1` sensor registry** (100% read-only ADB) ([extract_vendor_fw.py](./scripts/extract_vendor_fw.py)):
+   ```bash
+   python3 ./scripts/extract_vendor_fw.py --mode build --out ./vendor-fw-build --dry-run
+   python3 ./scripts/extract_vendor_fw.py --mode build --out ./vendor-fw-build
+   ```
+2. **Inspect user-supplied iPadOS 27 (`24A446`) IPSW & assemble `SHNGROOT v2`** ([extract_ipsw_ipados27.py](./scripts/extract_ipsw_ipados27.py)):
+   ```bash
+   python3 ./scripts/extract_ipsw_ipados27.py --mode inspect-ipsw --ipsw ./iPadOS_27.0.1_24A446.ipsw --json
+   python3 ./scripts/extract_ipsw_ipados27.py --mode build-shngroot \
+     --decrypted-dir ./ipsw-decrypted --vroot-dir ./verified-root-24A446 \
+     --out ./shngroot-opd2515-24A446.img
+   ```
+3. **Inspect or resize blank `DBRDISK1` `SHNGDATA` sparse seed** (`64/96/128 GiB` for 256 GB, `306 GiB` for 512 GB) ([grow_data_seed.py](./scripts/grow_data_seed.py)):
+   ```bash
+   python3 ./scripts/grow_data_seed.py --mode inspect --base ./data-ram2g.dbr --json
+   python3 ./scripts/grow_data_seed.py --mode grow --base ./data-ram2g.dbr --out ./data-128g.dbr --gib 128 --dry-run
+   ```
+4. **Unpack locally built Android Boot v0 image into `full-kit` or 5-file `upgrade-5`** (pure Python FAT32, no `mtools`/`hdiutil`) ([extract_esp_kit.py](./scripts/extract_esp_kit.py)):
+   ```bash
+   python3 ./scripts/extract_esp_kit.py --boot-img ./out/opd2515-ipados27.img --mode full-kit --out ./local-ipados27-kit
+   python3 ./scripts/extract_esp_kit.py --boot-img ./out/opd2515-ipados27.img --mode upgrade-5 --out ./esp-update
+   ```
 
 ---
 
@@ -104,6 +135,7 @@ Use to completely undo `p17` and remove `iPadOS 27` from SuperFb without touchin
 
 Load only the reference file needed for the current question:
 
+- **0→1 local asset extraction & zero-binary compliance guide**: [references/asset-extraction.md](./references/asset-extraction.md)
 - **Hard safety boundaries & copyright rules**: [references/safety-redlines.md](./references/safety-redlines.md)
 - **LUN0/LUN4 layout, 256G vs 512G math, 4K alignment, `DRID v2` binary spec**: [references/dualboot-architecture.md](./references/dualboot-architecture.md)
 - **Old ABL vs GBL (`product=canoe`), Vol-Up menu, stock `BDS.efi` `0x3e`, Next-slot recovery, macOS USB traps**: [references/troubleshooting.md](./references/troubleshooting.md)
