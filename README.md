@@ -1,0 +1,211 @@
+# OPPO Pad Mini 刷 iPadOS 27 — 无损双系统刷机 Skill（OPD2515）
+
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0%20(MIT%20%2B%20NO%20CLAUDE)-red.svg)](LICENSE)
+[![Python 3.9+ stdlib only](https://img.shields.io/badge/Python-3.9%2B%20stdlib%20only-green.svg)](#prerequisites--前置要求)
+
+> 面向 **OPPO Pad Mini（OPD2515 / OP6548L1，骁龙 8 Gen 5 / SM8845P）** 的无损双系统刷 iPadOS 27 安全刷机工具与 Agent Skill，支持 **Android 16 ↔ iPadOS 27 脱线双系统部署**、**5 秒原子内核升级** 与 **1 分钟无损还原原厂**。
+
+---
+
+## 写在前面：从一台 iPod shuffle 说起
+
+我买的第一件苹果产品，是一台小小的 iPod shuffle。
+
+它轻得几乎没什么存在感，甚至连屏幕都没有。你只能凭手感摸着那几个简单的按键切歌，任由它在口袋里随机播放。可就是这么一个小东西，让我第一次隐约觉得，原来电子产品不必只是冷冰冰的参数堆砌，它可以被做得很克制、很体面，安静地陪你走过很长一段日常。
+
+后来这些年，桌面上、包里的苹果设备越攒越多。谈不上什么品牌执念，大概只是单纯喜欢那种顺手、细腻、不打扰人的体验。
+
+直到有一天，在网上看到别人给 OPPO 平板刷进了 macOS。那一刻心里突然痒了一下——手边其实并不缺设备，但还是没忍住，专门买了一台 **OPPO Pad Mini** 回来。
+
+平心而论，OPPO 这台小平板的硬件打磨得很扎实，原厂 **ColorOS** 的动画和细节也做得很细腻；只是自带的各种捆绑软件，尤其是动辄弹出的层层权限与协议授权，总让人用着不太放心。索性趁着这股劲头动手折腾：先给它刷上了 macOS，用下来总觉得不够稳定，也不太贴合 8.8 寸小平板的习惯，于是干脆决定再试试刷进 **iPadOS**。
+
+能点亮是一回事，能真正拿在手里顺手地用是另一回事。一路折腾下来，从触控、显示、相机对焦、功耗温控到拔线无损双系统，一点点把它磨成了现在这样一台愿意每天随手拿起来用的小平板。
+
+有时候我会想，再往后走，也许电子产品本来就不该再有那么森严的“系统之分”了。玻璃、硅片和电池不该永远被背面的标识锁死，系统归根结底只是人和硬件沟通的语言。在那一天真正到来之前，总得有人出于纯粹的好奇，先试着把墙推开一条缝。
+
+这个仓库和这套刷机 Skill，就是留给同样喜欢折腾的人的。如果你手里也正好有一台 OPPO Pad Mini，也喜欢亲手试探硬件的边界，欢迎拿去折腾，祝你玩得开心。
+
+> **About this project**
+> An Agent Skill and zero-dependency Python 3 safety-gated CLI suite (licensed under **[MITNC-1.0 / MIT + NO CLAUDE](LICENSE)** — MIT-style freedom for everyone except Excluded Parties under [the-shop/mitnc](https://github.com/the-shop/mitnc)) for lossless **Android ↔ iPadOS 27** untethered dual-boot setup, 5-second atomic `p17 unixnu_esp` kernel upgrades, 1-minute factory rollback, and boot diagnostics on **OPPO Pad Mini (`OPD2515` / `OP6548L1`, SM8845P)**.
+
+---
+
+## 我们针对 iPadOS 27 做了哪些底层优化 / Key Engineering Optimizations
+
+为了让 OPPO Pad Mini 上的 iPadOS 27 从“能开机演示”进化到“顺手、通透、低功耗的日常小平板”，我们在多个底层子系统上做了数十轮实机剖析与架构级调优：
+
+### 1. 显示观感、帧同步与 144 Hz 触控
+- **iPadOS 27 `IOMFB` 完整帧同步链路**：针对 `24A446` 内核提取并验证全部 9 个 PAC vtable 槽位，补齐 `FrameInfo` / `SwapInfo` / `RelbufInfo` 回调、120 帧 PLL 锚点与 SMMU CB3 预映射，解决 `119.94 Hz` 面板硬件 TE 与系统定时器相位漂移导致的周期性掉帧。
+- **还原 BOE XN254 OLED 通透质感**：切回干净的 8-bit BGRA sRGB 管线并默认直通 DSPP、关闭未校准 ALS 引发的假原彩色温衰减、按实测面板亮度点重标定 30%–80% 日常亮度曲线，并彻底根治多任务卡片列表黑色背景（`w30r`/`b3a8` XR10 分配失败）。
+- **汇顶 GT9966 20 MHz SPI + 144 Hz 触控管线**：自动握手验证 `20 MHz` SPI 速率（10 万+ 实机帧零错误），触控线程提升至实时调度策略、切换 DMA 前 `spiT0` 真实时间戳并发布 `ReportInterval=6944`（144 Hz）；适配 8.8 寸大尺寸原生 iPad 键盘比例与圆角安全区状态栏显示。
+- **非阻塞背光与安静日志**：消除 DPU 背光 DMA 最高 `6.25 ms` 的 CPU 忙等，并将常规调光与 Wi-Fi 扫描日志纳入调试开关门控。
+
+### 2. GPU 流水线、内核验签、大小核调度与温控
+- **解除单环 Adreno 829 `waitUntilScheduled` 同步死等**：针对单 FIFO 环 Adreno 829 移除冗余整帧 GPU 阻塞等待，实测 `IOSurface` 调度延迟降低 **7.8×**（`1.32 ms → 0.17 ms`），App→合成器流水线吞吐提升 **2.57×**（`0.61 ms/帧`）。
+- **内核 ARMv8 硬件 SHA-256 + 32 路分片锁**：在内核 `corecrypto_sha2` 接入叶安全 ARMv8 硬件 SHA-256 指令（`384` 条硬件指令，稳态 `830–1,000 MiB/s`），同时为 APFS/Sandbox 解锁硬件验签；将 `cs_native4k_lazy_lock` 拆分为 32 路分片锁，锁等待耗时降低 **56.5%**（`0.47 us/块`）。
+- **释放 6 颗 3.32 GHz Oryon 性能核（AMP 调度优化）**：开启 `P → E` 实时线程溢出与 `FIXPRI`/`FG`/`IN` 低权重溢出（`low_spill=8`），不再把所有 UI/RT 线程死挤在 2 颗超大核上；配合解除 CPU `384 MHz` 死区、GPU 提交锁解耦（`gSpaceLock`/`gSubmitLock`）、修复 `OOB_GPU_SET` 启动竞态、混合 `120 ms` UI 感知 IFPC、单次批量 RPMh 投票、异步壳温 NTC 采样、行缓冲串口日志与拔线休眠降频，实机 **SoC 温度从 `64.8°C`（已限频）降至 `~53.9°C`（零限频），整机功耗从 `9.3–10.7 W` 腰斩至 `~5.0 W`**。
+
+### 3. 相机对焦、全套传感器与无损双系统生态
+- **后置相机（SC1320CS + DW9800W VCM）对焦重写**：实时线程稳定 `TFE0 WM[23]` 帧流（将高频软复位压至零丢包）、按真实 `~22 ms` SAC4 特性用寄存器 `0x05` BUSY 轮询等待马达停稳、放宽重力偏移行程（`290..820`）并接入增益自适应多尺度 CDAF + 3 点抛物线插值（实机覆盖无穷远 `dac=371` 至微距 `dac=733`），同时在 `cameracaptured` 端到端接通原生 `AVCaptureDevice` 对焦与曝光能力。
+- **完整外设与系统闭环**：接齐加速度计/陀螺仪/磁力计/环境光/屏幕旋转、立体声扬声器与麦克风、Wi-Fi 自动重连与地图定位、iPadOS 27 `InstallCoordination` 原生 IPA 安装器、配套控制工具与音频不打断修复，以及本仓库这套零依赖防变砖双系统刷机 Skill。
+
+---
+
+## 特别鸣谢 & 上游署名 / Special Thanks & Upstream Credits
+
+### 特别感谢 Gemini
+**特别感谢 [Google Gemini](https://gemini.google.com/)（及 Antigravity 协作智能体）**。这一路从最早让系统点亮，到几十个版本的内核反汇编、驱动排错、实时性能画像、温控功耗压榨，再到最后把整套踩坑经验沉淀成安全防变砖的刷机 Skill，几乎每一个深夜的日志分析、补丁推演和实机验证，都有 Gemini 一起并肩折腾——没有 Gemini，一个人的业余时间很难把这么多底层细节打磨到今天这个程度。
+
+### 致谢所有开源上游项目与贡献者
+同样，能走到今天完全站在无数开源作者与社区先行者的肩膀上。向一路上用到的每一个上游项目和贡献者致以最诚挚的感谢：
+
+| 上游项目 / 作者 | 贡献与致谢内容 | 许可证 |
+|---|---|---|
+| **[OPPO-Pad-Mini-macOS-Release](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release)** & **[GuangYiDing/gbl_root_canoe](https://github.com/GuangYiDing/gbl_root_canoe)**（`GuangYiDing`） | 最初启发我入手 OPPO Pad Mini 的项目；提供了 `OPD2515` 硬件底包、双系统无损分区方案、驱动生态与 `0x3d`/`0x3e` GBL 引导扩展 | `BSD-2-Clause-Patent` / `GPL-3.0-only` |
+| **[UniXNU](https://github.com/UniXNU/UniXNU)** 及核心组件（`UniXNU-sheng`、`DarwinBoot`、`XnuPrelink`、`RamBlock`、`ArmCpu`、`ArmVirtPlatform`、`ArmDTPlatform`、`GopFramebuffer`、`SoftwareAES`、`AdrenoFirmware`、`QcomGeniSpi`、`AppleKeyStoreState`、`VerifiedRoot`、`QcomIris`） | **没有 UniXNU 就没有这一切**——整个 UEFI 引导链、内核预链接、显示/存储/安全框架与驱动基座皆源于 UniXNU 社区贡献者的卓越工作 | `BSD-2-Clause-Patent` / `GPL-2.0-only`（`QcomIris`） |
+| **[UniXNU-iceland](https://github.com/mzakamin-hub/UniXNU-iceland)** | 为 AGX 图形加速、音频与 USB xHCI 提供了关键适配参考 | `BSD-2-Clause-Patent` |
+| **[AdrenoMetal](https://github.com/UniXNU/AdrenoMetal)**（及 [GuangYiDing/AdrenoMetal](https://github.com/GuangYiDing/AdrenoMetal)）、**Adreno740**、[ArmSmmu4K](https://github.com/UniXNU/ArmSmmu4K)（及 [GuangYiDing/ArmSmmu4K](https://github.com/GuangYiDing/ArmSmmu4K)）、**AdrenoPM4**、**AirNir**、**metal2vulkan** 与 **Mesa / Freedreno Turnip** | 让 Adreno 829 真正跑起高性能 Metal-on-Vulkan 硬件渲染的完整图形栈 | `MIT` / `GPL-2.0-or-later OR LGPL-3.0-or-later` |
+| **[ShengUfs](https://github.com/UniXNU/ShengUfs)**（`blu-sharky`）与 **[QcomBaseband](https://github.com/UniXNU/QcomBaseband)**（`Trogdor-ipadOS` contributors） | 高通平台 UFS 存储与底层通信基础组件 | `BSD-2-Clause` |
+| **[SuperTurtleDev/gbl_root_canoe](https://github.com/SuperTurtleDev/gbl_root_canoe)**（SuperFb / GBL）、**[TianoCore EDK2](https://github.com/tianocore/edk2)** 与 **UniXNURamDiskDxe** 贡献者（Andrei Warkentin、Bingxing Wang、DuoWoA authors、Samuel Tulach、Travis Geiselbrecht、Linaro、ARM 等） | 脱线双系统开机引导菜单、UEFI 工具链与内存盘引导支持 | `GPL-3.0-only` / `BSD-2-Clause-Patent` / `BSD-2-Clause` |
+| **Linux Kernel Qualcomm Iris 驱动**（`drivers/media/platform/qcom/iris`，Qualcomm Innovation Center）与 **Apple Open Source**（`xnu`、`IOStorageFamily`、`IOHIDFamily`、`libdispatch`、`libplatform`、`libpthread`） | 视频编解码硬件驱动与开源内核基础（仅源码参考或本地个人编译时使用） | `GPL-2.0-only` / `APSL-2.0` / `Apache-2.0` |
+
+*本仓库为独立社区折腾与研究项目，与 Apple Inc.、OPPO、Qualcomm、Google 及上述上游项目均无任何官方关联或背书。*
+
+---
+
+## License, Copyright & Compliance / 许可协议、版权与合规声明
+
+- **License / 协议（[MITNC-1.0 — MIT + NO CLAUDE](LICENSE)）**：本仓库原创脚本、Skill 与文档采用 **[MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)](https://github.com/the-shop/mitnc)** 源码可用协议（Source-Available，非 OSI 开源协议）——对非排除方的个人、研究者与开发者授予 MIT 风格的自由使用、修改、分发与商用权限，同时明确排除 Anthropic, PBC 及其关联方与 Claude 相关抓取/训练/评估管道。
+- **Zero proprietary binaries / 零闭源二进制分发**：This repository contains **only** MITNC-1.0 licensed documentation, templates, and Python 3 standard-library scripts. It does **not** host, bundle, or link to Apple IPSW/OS images, prebuilt `boot.img`/`kernel.macho`/`.trustcache`/Data seeds, or OPPO/Qualcomm proprietary firmware.（同时因 `qcom_iris` 源码为 `GPL-2.0-only`，禁止公开再分发链接后的组合内核镜像，仅限个人本机构建使用。）
+- **Scope / 仓库范围**：本仓库发布的是**刷机 Skill 与零依赖安全工具链**（用于安全完成备份、`p17` 双系统部署、5 秒原子升级与 1 分钟回滚）；装机所需的 `./local-ipados27-kit` 或 `./esp-update` 需由用户基于官方 Apple IPSW、上述上游开源项目源码及本机提取的固件在本地自行构建。
+- **BYO-IPSW & local extraction / 自备 IPSW 与本机提取**：Users must source official Apple IPSW assets directly from Apple and extract hardware firmware exclusively from their own rooted OPD2515 device.
+- **Unique per-device identity / 每机独立硬件身份**：Every device receives a freshly generated, cryptographically random 64-byte `DRID v2` `IDENTITY.BIN` (`secrets.token_bytes`). Never reuse or share `IDENTITY.BIN` files across devices.
+
+---
+
+## Install / 安装方式
+
+Compatible with **Antigravity (`agy-customizations`)**, **OpenAI Codex**, and the open **`npx skills`** / `SKILL.md` ecosystem.
+
+### Option 1: `npx skills add` (Recommended / 推荐)
+
+```bash
+npx skills add aigogogo123/opd2515-ipados27-flasher
+```
+
+### Option 2: Manual Copy / 手动安装
+
+Copy `skills/opd2515-ipados27-flasher/` into your agent's skills directory:
+
+| Agent / Host | Target Directory |
+|---|---|
+| **Antigravity (workspace)** | `<repo>/.agents/skills/opd2515-ipados27-flasher/` |
+| **Antigravity (global)** | `~/.gemini/config/skills/opd2515-ipados27-flasher/` |
+| **Codex** | `~/.codex/skills/opd2515-ipados27-flasher/` |
+| **Generic `SKILL.md` host** | `~/.agents/skills/opd2515-ipados27-flasher/` |
+
+安装完成后，将已解锁并 Root 的 OPPO Pad Mini 连上电脑，直接对你的 Agent 说：
+- 「帮我给 OPPO Pad Mini 装无损双系统 iPadOS 27」
+- 「帮我把双系统内核无损升级到新版」
+- 「帮我把平板 1 分钟还原回原厂分区」
+
+---
+
+## Prerequisites / 前置要求
+
+| Requirement | Details / 说明 |
+|---|---|
+| **Device** | **OPPO Pad Mini (`OPD2515` / `OP6548L1`)** — 512 GB or 256 GB UFS 4.0 (4096 B sectors). `OPD2516` and other devices are hard-rejected. |
+| **Bootloader & GBL** | Bootloader unlocked (`ro.boot.flash.locked=0`, `ro.boot.verifiedbootstate=orange`) with GBL/SuperFb (`product=canoe`, `/mnt/vendor/persist/efisp/BOOTENTRIES`). |
+| **Android Root ADB** | Permanent root (`adb shell su -c id` → `uid=0(root)`), USB data cable connected in Android mode. |
+| **Existing `p16 unixnu`** | Partition `p16 unixnu` already provisioned with `SHNGROOT v2` and sufficient headroom for a 512 MiB tail shrink. |
+| **Host Environment** | Python 3.9+ (**stdlib only**, zero `pip` packages) and Android Platform-Tools (`adb`). |
+
+---
+
+## Four Workflows / 四大核心工作流
+
+All 5 scripts support `--dry-run`, `--serial <adb-serial>`, `--json`, and strict exit codes (`0` OK, `1` runtime/ADB error, `2` usage/input error, `3` safety-gate refusal, `4` integrity verification failure).
+
+### 1. First-Time Lossless Dual-Boot Install / 首次无损脱线双系统部署
+
+```bash
+SCRIPTS="skills/opd2515-ipados27-flasher/scripts"
+
+# Step 1: Read-only hardware, BL, root, SKU (256G/512G), and p16/p17 preflight
+python3 "$SCRIPTS/preflight_check.py"
+
+# Step 2: Mandatory read-only backup (LUN0 primary+backup GPT, sde88, BOOTENTRIES)
+python3 "$SCRIPTS/backup_device.py" --out ./opd2515-backup
+
+# Step 3: Dry-run preview, then create 0700 FAT32 p17 + unique DRID v2 + dual slots
+python3 "$SCRIPTS/setup_dualboot_p17.py" \
+  --backup-dir ./opd2515-backup \
+  --payload-dir ./local-ipados27-kit \
+  --dry-run
+
+python3 "$SCRIPTS/setup_dualboot_p17.py" \
+  --backup-dir ./opd2515-backup \
+  --payload-dir ./local-ipados27-kit
+
+# If booted Android did not expose /dev/block/sda17 immediately (BLKRRPART EBUSY
+# while /data is mounted), setup_dualboot_p17.py exits cleanly after sgdisk --verify.
+# Reboot Android once (`adb reboot`), then resume Phase 2:
+python3 "$SCRIPTS/setup_dualboot_p17.py" \
+  --backup-dir ./opd2515-backup \
+  --payload-dir ./local-ipados27-kit \
+  --skip-partition --format-p17
+```
+
+### 2. 5-Second Atomic `p17` Kernel Upgrade / 5 秒原子 `p17` 内核升级
+
+```bash
+# Optionally rotate current kernel-stable.* -> kernel-next.* before atomic swap
+python3 "$SCRIPTS/atomic_upgrade_p17.py" \
+  --upgrade-dir ./esp-update \
+  --rotate-to-next \
+  --dry-run
+
+python3 "$SCRIPTS/atomic_upgrade_p17.py" \
+  --upgrade-dir ./esp-update \
+  --rotate-to-next
+```
+
+Validates local 5-file `SHA256SUMS.txt`, rejects `fb-10bit=1` (unless `--allow-10bit`) and macOS Boot Guard keys, performs atomic `.tmp → sync → mv → umount → drop_caches → ro remount → cold-read SHA-256`, and verifies `IDENTITY.BIN` is untouched.
+
+### 3. 1-Minute Factory Rollback / 1 分钟原厂无损回滚
+
+```bash
+python3 "$SCRIPTS/rollback_factory.py" --backup-dir ./opd2515-backup --dry-run
+python3 "$SCRIPTS/rollback_factory.py" --backup-dir ./opd2515-backup
+```
+
+Requires a 4/4 `SHA256SUMS.txt` match + UEFI GPT header CRC-32 & cross-SKU `last_lba` verification before touching the tablet; restores LUN0 backup+primary GPT and `BOOTENTRIES.orig`, removes `/mnt/vendor/persist/efisp/UniXNU.efi`, and **never** touches `sde88`, `userdata`, or `SHNGDATA`.
+
+### 4. Troubleshooting & Diagnostics / 排障与诊断
+
+See [troubleshooting.md](./skills/opd2515-ipados27-flasher/references/troubleshooting.md) for:
+- Stock Android ABL Fastboot (with icon) vs GBL Fastboot (`product=canoe`)
+- Vol-Up SuperFb Boot Menu timing and `[ui] scale = 4`
+- Why stock `BDS.efi` ignores `0x3e` one-shot Android reboot
+- `ipados-next` fallback recovery
+- macOS USB accessory authorization and charge-only USB-C cable traps
+
+---
+
+## Ironclad Safety Guarantees / 核心安全护栏
+
+1. **`p17` hard-locked to `0700` Microsoft Basic Data (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`)** — `EF00` (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`) is hard-refused so LUN0 never hijacks LUN4 `efisp` (`sde88`).
+2. **Never flashes `boot_a`/`boot_b`, `abl_*`, `xbl_*`, `sde88`, `persist`, or `userdata`**, and never runs `adb reboot bootloader`.
+3. **Refuses destructive actions without a verified 4/4 backup** (including UEFI GPT CRC-32 & cross-SKU capacity match on rollback) and refuses overwriting an existing verified backup unless `--force` is passed.
+4. **Rejects macOS Boot Guard keys (`fallback`, `max_failures`, `boot_guard_platform`) and `fb-10bit=1` on iPadOS 27**, and enforces `< 1020 B` `DarwinBoot` kernel boot-args.
+
+---
+
+## Running Offline Unit Tests / 运行离线单元测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+All tests run 100% offline with mocked `adb` calls and verify every safety gate, SKU auto-detection, `DRID v2` byte-level CRC/uniqueness, cold-read SHA mismatch handling, two-phase Android reboot resume, and cross-SKU factory rollback pre-checks.

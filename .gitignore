@@ -1,0 +1,27 @@
+# Python bytecode / test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# macOS / OS metadata
+.DS_Store
+._*
+
+# Local device backups, identities, and build/flash payloads (NEVER commit!)
+opd2515-backup/
+backup-*/
+*backup*/
+local-ipados27-kit/
+esp-update*/
+IDENTITY.BIN
+identity.bin
+*.ipsw
+*.img
+*.macho
+*.gpuaddon
+*.trustcache
+*.adt
+*.vroot
+*.dbr
+.token
