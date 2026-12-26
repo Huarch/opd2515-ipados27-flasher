@@ -40,13 +40,14 @@
 - **还原 BOE XN254 OLED 通透质感**：切回干净的 8-bit BGRA sRGB 管线并默认直通 DSPP、关闭未校准 ALS 引发的假原彩色温衰减、按实测面板亮度点重标定 30%–80% 日常亮度曲线，并消除 DPU 背光 DMA 最高 `6.25 ms` 的 CPU 忙等。
 - **汇顶 GT9966 20 MHz SPI + 144 Hz 触控、大键盘与圆角适配**：自动握手验证 `20 MHz` SPI 速率（10 万+ 实机帧零错误），触控线程提升至实时调度、切换 DMA 前 `spiT0` 真实时间戳并发布 `ReportInterval=6944`（144 Hz）；修复中英文输入卡顿丢键、按 8.8 寸屏调大原生 iPad 键盘比例、修复底部上滑手势与 Dock 触控，并修正顶部左右状态栏被屏幕圆角裁切的问题。
 
-### 2. GPU 流水线、内核验签、大小核调度与温控功耗
-- **解除单环 Adreno 829 `waitUntilScheduled` 同步死等**：针对单 FIFO 环 Adreno 829 移除冗余整帧 GPU 阻塞等待，实测 `IOSurface` 调度延迟降低 **7.8×**（`1.32 ms → 0.17 ms`），App→合成器流水线吞吐提升 **2.57×**（`0.61 ms/帧`）。
-- **内核 ARMv8 硬件 SHA-256 + 32 路分片锁**：在内核 `corecrypto_sha2` 接入叶安全 ARMv8 硬件 SHA-256 指令（`384` 条硬件指令，稳态 `830–1,000 MiB/s`），同时为 APFS/Sandbox 解锁硬件验签；将 `cs_native4k_lazy_lock` 拆分为 32 路分片锁，锁等待耗时降低 **56.5%**（`0.47 us/块`）。
+### 2. GPU 流水线、内核验签、大小核调度、Jetsam 保护与温控功耗
+- **解除单环 Adreno 829 `waitUntilScheduled` 同步死等 & `SurfaceGenTable` 精确追踪**：针对单 FIFO 环 Adreno 829 移除冗余整帧 GPU 阻塞等待，实测 `IOSurface` 调度延迟降低 **7.8×**（`1.32 ms → 0.17 ms`），App→合成器流水线吞吐提升 **2.57×**（`0.61 ms/帧`）；重写 GPU `SurfaceGenTable`（`<= 3` 页小表面直通 PFN 锚点、`16384/2048` 扩容 SoA 索引与单表面局部物理别名隔离），消除 `IOSurface` 代际查询溢出退化为 `0x0`，并新增 `kern.opd2515.agx_sgen` / `fb5c` 只读遥测 sysctl。
+- **内核 ARMv8 硬件 SHA-256 + 32 路分片锁 + Jetsam 死区保护**：在内核 `corecrypto_sha2` 接入叶安全 ARMv8 硬件 SHA-256 指令（`384` 条硬件指令，稳态 `830–1,000 MiB/s`），同时为 APFS/Sandbox 解锁硬件验签；将 `cs_native4k_lazy_lock` 拆分为 32 路分片锁，锁等待耗时降低 **56.5%**（`0.47 us/块`）；补齐内核 `Jetsam` 死区下限（为 `mediaplaybackd`、`airplayd`、`SBRendererService`、`assetsd` 及 `25–64 MiB` 区间 `MEMLIMIT_INACTIVE_FATAL` 守护进程抬升安全内存下限），防止 Metal/Turnip 与媒体后台服务被误杀。
 - **释放 6 颗 3.32 GHz Oryon 性能核（AMP 调度）与温控功耗腰斩**：开启 `P → E` 实时线程溢出与 `FIXPRI`/`FG`/`IN` 低权重溢出（`low_spill=8`），不再把所有 UI/RT 线程死挤在 2 颗超大核上；配合解除 CPU `384 MHz` 死区、GPU 提交锁解耦（`gSpaceLock`/`gSubmitLock`）、修复 `OOB_GPU_SET` 启动黑屏竞态、混合 `120 ms` UI 感知 IFPC、单次批量 RPMh 投票、异步壳温 NTC 采样、行缓冲串口日志与拔线休眠降频，实机 **SoC 温度从 `64.8°C`（已限频）降至 `~53.9°C`（零限频），整机功耗从 `9.3–10.7 W` 腰斩至 `~5.0 W`**。
 
-### 3. Wi-Fi、蓝牙与 GPS / 地图定位
+### 3. Wi-Fi、原生隔空投送（AirDrop）、蓝牙与 GPS / 地图定位
 - **Wi-Fi 稳定连接与自动重连**：完成 WCN7750 固件/BDF/RegDB 管线加载，修复记住密码后需手动重连的问题，实现已知 Wi-Fi 开机自动连接，并门控高频扫描日志避免主线程干扰。
+- **原生隔空投送（AirDrop / `awdl0`）与灭屏省电静默**：在 iPadOS 27 原生实现 `IO80211APIUserClient` / `IO80211P2PInterface` 与 BSD `awdl0` 接口（启动参数 `awdl=1`，配套 XNU `IOUserClient` 内存映射授权），打通 `wifip2pd` / `sharingd` 完整隔空投送栈；接入亮/灭屏联动静默逻辑，灭屏时即刻静默空闲 AWDL，正在进行的隔空投送完成后自动休眠。
 - **蓝牙全栈打通**：接通蓝牙芯片上电初始化与 `bluetoothd` UART 控制通道，支持正常扫描、配对与蓝牙外设连接。
 - **GPS / 地图定位**：打通 `locationd` 与 Wi-Fi 定位链路，修复系统地图无法定位的问题。
 
@@ -55,11 +56,11 @@
 
 ### 5. 前后双摄、硬件对焦与 FaceTime
 - **前后置双摄（SC1320CS 后摄 + SC820CS 前摄）**：修复相机方向校准、长时间预览黑屏、原生相机闪退与切换前置无响应，支持 FaceTime 前后摄视频通话。
-- **后置 DW9800W VCM 对焦全链路重写**：实时线程稳定 `TFE0 WM[23]` 帧流（将高频软复位压至零丢包）、按真实 `~22 ms` SAC4 特性用寄存器 `0x05` BUSY 轮询等待马达停稳、放宽重力偏移行程（`290..820`）并接入增益自适应多尺度 CDAF + 3 点抛物线插值（实机覆盖无穷远 `dac=371` 至微距 `dac=733`），同时在 `cameracaptured` 端到端接通原生 `AVCaptureDevice` 对焦与曝光能力。
+- **后置 DW9800W VCM 对焦、工厂 EEPROM 标定与点按 ROI 全链路打通**：提高 `TFE0 WM[23]` 流工作线程实时调度预算并补齐 45 ms 整槽 DRAM 恢复机制，进一步稳住冷启动首帧流；修正后置 `ivymain_eeprom` 工厂微距/无穷远寄存器地址（`0x071f`/`0x0721`）实现开机直通工厂标定；按真实 `~22 ms` SAC4 特性用寄存器 `0x05` BUSY 轮询等待马达停稳、放宽重力偏移行程（`290..820`）并接入增益自适应多尺度 CDAF + 3 点抛物线插值（实机覆盖无穷远 `dac=371` 至微距 `dac=733`）；并通过标准 UVC `CT_PANTILT_ABSOLUTE` 8 字节通道在 `cameracaptured` 与虚拟 UVC 驱动间端到端打通原生 `AVCaptureDevice` 点按对焦与点按测光 ROI。
 
-### 6. 全套传感器、电源按键与无损双系统生态
+### 6. 全套传感器、电源按键、USB-C OTG 与无损双系统生态
 - **全套传感器与自动旋转**：接齐加速度计、陀螺仪、磁力计、环境光与方向传感器，修复横竖屏旋转震颤/卡死与自动亮度跳变过于敏感的问题；同步保留汇顶 GT9966 手写笔（OPPO Pencil 3）HID 通道。
-- **电源键、应用安装与双系统工具链**：修复长按电源键呼出关机菜单与控制中心关机/重启；修复商店/天气连通并升级 iPadOS 27 `InstallCoordination` 原生 IPA 安装器、配套控制 App，以及本仓库这套零依赖防变砖双系统刷机 Skill。
+- **USB-C OTG 主机模式、电源键、应用安装与双系统工具链**：在 `opd-debugd`（本地回环鉴权接口）与配套控制 App `OPDControl` 中接通 **USB-C OTG 主机模式**切换（「关闭 / USB 2.0 / USB 3.0」+ 实时 VBUS/电流/外设状态回显，严格保留 `usbcon=1` 与 SOCCP 供电保护互锁）；修复长按电源键呼出关机菜单与控制中心关机/重启；修复商店/天气连通并升级 iPadOS 27 `InstallCoordination` 原生 IPA 安装器，以及本仓库这套零依赖防变砖双系统刷机 Skill。
 
 ---
 

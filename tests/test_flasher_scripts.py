@@ -457,6 +457,14 @@ class TestSetupDualbootP17(unittest.TestCase):
         ok2, errs2 = upgrade_p17.validate_unixnu_toml(text)
         self.assertTrue(ok1, errs1)
         self.assertTrue(ok2, errs2)
+        args_lines = re.findall(r'^args\s*=\s*"([^"]+)"', text, flags=re.MULTILINE)
+        self.assertEqual(len(args_lines), 2)
+        for args_val in args_lines:
+            self.assertLess(len(args_val.encode("utf-8")), 1020)
+            self.assertIn("awdl=1", args_val.split())
+            self.assertIn("fb-bgra=1", args_val.split())
+            self.assertIn("tu-cb=0", args_val.split())
+            self.assertNotIn("fb-10bit=1", args_val.split())
 
     def test_drid_v2_format_crc_and_uniqueness_across_calls(self):
         rec1 = setup_p17.generate_unique_drid_v2()
