@@ -264,9 +264,9 @@ class TestPreflightCheck(unittest.TestCase):
                 if has_bootentries:
                     return cp("HAS_BOOTENTRIES\nHAS_ABL_NORMAL\nNormal Boot:ABL_normal.efi\n")
                 return cp("")
-            if "sgdisk -i 16" in shell_str:
+            if "sgdisk --info=16" in shell_str:
                 return cp(p16_text)
-            if "sgdisk -i 17" in shell_str:
+            if "sgdisk --info=17" in shell_str:
                 return cp(p17_text)
             if "dd if=/dev/block/by-name/unixnu" in shell_str:
                 return cp("SHNGROOT\nSHNGDATA\n")
@@ -531,9 +531,9 @@ class TestSetupDualbootP17(unittest.TestCase):
                     return cp("uid=0(root)\n")
                 if "blockdev --getsize64" in s:
                     return cp("509272391680\n4096\n")
-                if "sgdisk -i 16" in s:
+                if "sgdisk --info=16" in s:
                     return cp(make_sgdisk_info(16, "unixnu", "0FC63DAF-8483-4772-8E79-3D69D8477DE4", p16_first, p16_last))
-                if "sgdisk -i 17" in s:
+                if "sgdisk --info=17" in s:
                     if created_p17["done"]:
                         return cp(make_sgdisk_info(17, "unixnu_esp", setup_p17.ALLOWED_P17_TYPE_GUID, p17_start, p17_end))
                     return cp("Partition #17 does not exist.\n")
@@ -606,9 +606,9 @@ class TestSetupDualbootP17(unittest.TestCase):
                     return cp("uid=0(root)\n")
                 if "blockdev --getsize64" in s:
                     return cp(f"{DEFAULT_512G_BYTES}\n4096\n")
-                if "sgdisk -i 16" in s:
+                if "sgdisk --info=16" in s:
                     return cp(make_sgdisk_info(16, "unixnu", "0FC63DAF-8483-4772-8E79-3D69D8477DE4", p16_first, p16_last))
-                if "sgdisk -i 17" in s:
+                if "sgdisk --info=17" in s:
                     if created_p17["done"]:
                         return cp(make_sgdisk_info(17, "unixnu_esp", setup_p17.ALLOWED_P17_TYPE_GUID, p17_start, p17_end))
                     return cp("Partition #17 does not exist.\n")
@@ -672,9 +672,9 @@ class TestSetupDualbootP17(unittest.TestCase):
                     return cp("uid=0(root)\n")
                 if "blockdev --getsize64" in s:
                     return cp(f"{DEFAULT_512G_BYTES}\n4096\n")
-                if "sgdisk -i 16" in s:
+                if "sgdisk --info=16" in s:
                     return cp(make_sgdisk_info(16, "unixnu", "0FC63DAF-8483-4772-8E79-3D69D8477DE4", p16_first, p16_last))
-                if "sgdisk -i 17" in s:
+                if "sgdisk --info=17" in s:
                     if created_p17["done"]:
                         return cp(make_sgdisk_info(17, "unixnu_esp", setup_p17.ALLOWED_P17_TYPE_GUID, p17_start, p17_end))
                     return cp("Partition #17 does not exist.\n")
@@ -720,9 +720,9 @@ class TestSetupDualbootP17(unittest.TestCase):
                     return cp("uid=0(root)\n")
                 if "blockdev --getsize64" in s:
                     return cp(f"{DEFAULT_512G_BYTES}\n4096\n")
-                if "sgdisk -i 16" in s:
+                if "sgdisk --info=16" in s:
                     return cp(make_sgdisk_info(16, "unixnu", "0FC63DAF-8483-4772-8E79-3D69D8477DE4", p16_first, p17_start - 1))
-                if "sgdisk -i 17" in s:
+                if "sgdisk --info=17" in s:
                     return cp(make_sgdisk_info(17, "unixnu_esp", setup_p17.ALLOWED_P17_TYPE_GUID, p17_start, p17_end))
                 if "NOT_EXPOSED" in s:
                     return cp("/dev/block/by-name/unixnu_esp\n")
@@ -782,9 +782,9 @@ class TestSetupDualbootP17(unittest.TestCase):
                     return cp("uid=0(root)\n")
                 if "blockdev --getsize64" in s:
                     return cp(f"{DEFAULT_256G_BYTES}\n4096\n")
-                if "sgdisk -i 16" in s:
+                if "sgdisk --info=16" in s:
                     return cp(make_sgdisk_info(16, "unixnu", "0FC63DAF-8483-4772-8E79-3D69D8477DE4", p16_first, p16_last))
-                if "sgdisk -i 17" in s:
+                if "sgdisk --info=17" in s:
                     if created_p17["done"]:
                         return cp(make_sgdisk_info(17, "unixnu_esp", setup_p17.ALLOWED_P17_TYPE_GUID, p17_start, p17_end))
                     return cp("Partition #17 does not exist.\n")
@@ -829,9 +829,9 @@ class TestSetupDualbootP17(unittest.TestCase):
                         return cp("uid=0(root)\n")
                     if "blockdev --getsize64" in s:
                         return cp(f"{DEFAULT_512G_BYTES}\n4096\n")
-                    if "sgdisk -i 16" in s:
+                    if "sgdisk --info=16" in s:
                         return cp(make_sgdisk_info(16, "unixnu", "0FC63DAF-8483-4772-8E79-3D69D8477DE4", p16_first, p16_last))
-                    if "sgdisk -i 17" in s:
+                    if "sgdisk --info=17" in s:
                         return cp(make_sgdisk_info(17, bad_name, bad_guid, p16_last + 1, p16_last + 131072))
                     return cp("")
 
@@ -867,9 +867,9 @@ class TestSetupDualbootP17(unittest.TestCase):
                     return cp("uid=0(root)\n")
                 if "blockdev --getsize64" in s:
                     return cp(f"{DEFAULT_512G_BYTES}\n4096\n")
-                if "sgdisk -i 16" in s:
+                if "sgdisk --info=16" in s:
                     return cp(make_sgdisk_info(16, "unixnu", "0FC63DAF-8483-4772-8E79-3D69D8477DE4", p16_first, p16_last))
-                if "sgdisk -i 17" in s:
+                if "sgdisk --info=17" in s:
                     return cp(make_sgdisk_info(17, "unixnu_esp", setup_p17.ALLOWED_P17_TYPE_GUID, p16_last + 1, p16_last + 131072))
                 if "NOT_EXPOSED" in s:
                     return cp("/dev/block/by-name/unixnu_esp\n")
@@ -928,7 +928,7 @@ class TestAtomicUpgradeP17(unittest.TestCase):
             s = cmd[-1]
             if "su -c id" in s:
                 return cp("uid=0(root)\n")
-            if "sgdisk -i 17" in s:
+            if "sgdisk --info=17" in s:
                 return cp(make_sgdisk_info(17, "unixnu_esp", upgrade_p17.ALLOWED_P17_GUID, 1000, 132071))
             if "cd /data/local/tmp/opd2515-upgrade && sha256sum" in s:
                 return cp("\n".join(f"{v}  {k}" for k, v in expected_sums.items()) + "\n")

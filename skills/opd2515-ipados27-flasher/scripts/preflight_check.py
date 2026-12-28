@@ -173,7 +173,7 @@ def run_preflight(
         build_adb_cmd(["shell", "su -c id"], serial),
         build_adb_cmd(["shell", "su -c 'blockdev --getsize64 /dev/block/sda && blockdev --getss /dev/block/sda'"], serial),
         build_adb_cmd(["shell", "su -c 'cat /mnt/vendor/persist/efisp/BOOTENTRIES'"], serial),
-        build_adb_cmd(["shell", "su -c 'sgdisk -i 16 /dev/block/sda; sgdisk -i 17 /dev/block/sda'"], serial),
+        build_adb_cmd(["shell", "su -c 'sgdisk --info=16 /dev/block/sda; sgdisk --info=17 /dev/block/sda'"], serial),
     ]
     if dry_run:
         return EXIT_OK, {
@@ -339,8 +339,8 @@ def run_preflight(
     )
 
     # 7. Existing p16 & p17 partition layout + headroom
-    p16_res = adb_su("sgdisk -i 16 /dev/block/sda 2>&1 || true", serial=serial)
-    p17_res = adb_su("sgdisk -i 17 /dev/block/sda 2>&1 || true", serial=serial)
+    p16_res = adb_su("sgdisk --info=16 /dev/block/sda 2>&1 || true", serial=serial)
+    p17_res = adb_su("sgdisk --info=17 /dev/block/sda 2>&1 || true", serial=serial)
     p16_info = parse_sgdisk_info(p16_res.stdout)
     p17_info = parse_sgdisk_info(p17_res.stdout)
 

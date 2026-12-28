@@ -334,7 +334,7 @@ def run_rollback(
             return EXIT_SAFETY, report
 
         # Push ONLY the 3 restored files (NEVER efisp-sde88.bin!)
-        adb_su(f"rm -rf {REMOTE_STAGE_DIR} && mkdir -p {REMOTE_STAGE_DIR}", serial=serial, timeout=20)
+        adb_su(f"rm -rf {REMOTE_STAGE_DIR} && mkdir -p {REMOTE_STAGE_DIR} && chmod 0777 {REMOTE_STAGE_DIR}", serial=serial, timeout=20)
         for name in RESTORE_FILES:
             pr = run_adb(["push", str(backup_dir / name), f"{REMOTE_STAGE_DIR}/{name}"], serial=serial, timeout=60)
             if pr.returncode != 0:

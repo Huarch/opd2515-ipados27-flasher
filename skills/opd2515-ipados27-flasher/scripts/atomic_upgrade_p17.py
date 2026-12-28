@@ -336,7 +336,7 @@ def run_upgrade(
             return EXIT_SAFETY, report
 
         # Confirm p17 exists and is 0700 (not EF00)
-        p17_out = adb_su("sgdisk -i 17 /dev/block/sda 2>&1 || true", serial=serial, timeout=20).stdout
+        p17_out = adb_su("sgdisk --info=17 /dev/block/sda 2>&1 || true", serial=serial, timeout=20).stdout
         guid_m = re.search(r"Partition GUID code:\s*([0-9A-Fa-f-]+)", p17_out)
         if not guid_m:
             report["error"] = f"REFUSED: p17 unixnu_esp not found on /dev/block/sda ({p17_out.strip()!r})."
@@ -350,7 +350,7 @@ def run_upgrade(
             return EXIT_SAFETY, report
 
         # Push 5 files to device staging dir
-        adb_su(f"rm -rf {REMOTE_STAGE_DIR} && mkdir -p {REMOTE_STAGE_DIR}", serial=serial, timeout=20)
+        adb_su(f"rm -rf {REMOTE_STAGE_DIR} && mkdir -p {REMOTE_STAGE_DIR} && chmod 0777 {REMOTE_STAGE_DIR}", serial=serial, timeout=20)
         for target_name, meta in files_meta.items():
             pr = run_adb(["push", str(meta["src_path"]), f"{REMOTE_STAGE_DIR}/{target_name}"], serial=serial, timeout=180)
             if pr.returncode != 0:

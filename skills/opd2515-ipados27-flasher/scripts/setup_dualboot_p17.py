@@ -628,8 +628,8 @@ def run_setup(
         lun0_bytes = int(glines[0])
 
         # Inspect p16 & p17
-        p16_info = parse_sgdisk_info(adb_su("sgdisk -i 16 /dev/block/sda 2>&1 || true", serial=serial).stdout)
-        p17_info = parse_sgdisk_info(adb_su("sgdisk -i 17 /dev/block/sda 2>&1 || true", serial=serial).stdout)
+        p16_info = parse_sgdisk_info(adb_su("sgdisk --info=16 /dev/block/sda 2>&1 || true", serial=serial).stdout)
+        p17_info = parse_sgdisk_info(adb_su("sgdisk --info=17 /dev/block/sda 2>&1 || true", serial=serial).stdout)
         if p16_info is None or p16_info["name"] != "unixnu":
             report["error"] = f"REFUSED: Expected p16 named 'unixnu' on /dev/block/sda (got {p16_info})."
             return EXIT_SAFETY, report
@@ -681,7 +681,7 @@ def run_setup(
                 return EXIT_INTEGRITY, report
 
             # Post-create hard assertion: p17 MUST be named 'unixnu_esp' and type 0700 (NEVER EF00)
-            p17_after = parse_sgdisk_info(adb_su("sgdisk -i 17 /dev/block/sda 2>&1", serial=serial).stdout)
+            p17_after = parse_sgdisk_info(adb_su("sgdisk --info=17 /dev/block/sda 2>&1", serial=serial).stdout)
             if p17_after is None or p17_after["type_guid"] != ALLOWED_P17_TYPE_GUID or p17_after["name"] != "unixnu_esp":
                 report["error"] = f"CRITICAL: Post-create p17 type/name check failed: {p17_after}"
                 return EXIT_INTEGRITY, report
@@ -757,7 +757,7 @@ def run_setup(
                 return EXIT_RUNTIME, report
 
         # Stage all files onto device temp dir
-        adb_su(f"rm -rf {REMOTE_STAGE_DIR} && mkdir -p {REMOTE_STAGE_DIR}", serial=serial)
+        adb_su(f"rm -rf {REMOTE_STAGE_DIR} && mkdir -p {REMOTE_STAGE_DIR} && chmod 0777 {REMOTE_STAGE_DIR}", serial=serial)
         expected_esp_sha: dict[str, str] = {}
 
         with tempfile.TemporaryDirectory(prefix="opd2515-id-") as td:
