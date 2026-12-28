@@ -1,0 +1,886 @@
+diff --git a/scripts/appsync/BacklightMode.m b/scripts/appsync/BacklightMode.m
+index fd6a80e..61f829f 100644
+--- a/scripts/appsync/BacklightMode.m
++++ b/scripts/appsync/BacklightMode.m
+@@ -1,31 +1,115 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // CoreBrightness on iPadOS 27 selects VMBLControl when MobileGestalt reports IsVirtualDevice, and that control drops every brightness
+ // request. The board reports a virtual platform for AMFI (ADT vmm-present) and many other frameworks read the same answer, so it stays
+-// true. Only backboardd's choice changes: initBLControl: gets the mode a physical device gets (1 instead of 3).
++// true. Only backboardd's choice changes: initBLControl: gets the mode a physical device gets (1 instead of 3), and
++// useSyncBrightnessTransactionForDisplay: answers NO so brightness updates go to the backlight service as brightness-nits rather than
++// QuartzCore's frame-synchronous DCP path (which has no handler registered here).
+ #import <Foundation/Foundation.h>
+ #import <objc/runtime.h>
+ #import <dlfcn.h>
++#import <os/log.h>
+ #import <stdlib.h>
+ #import <string.h>
++#import <sys/sysctl.h>
+ 
+ static BOOL (*originalInit)(id, SEL, long long);
++static BOOL (*originalUseSync)(id, SEL, id);
++static volatile int useSyncLogged;
++
++static BOOL bootArgSet(const char *key) {
++    char args[2048] = {};
++    size_t size = sizeof(args) - 1;
++    if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) return NO;
++    args[sizeof(args) - 1] = 0;
++    const size_t length = strlen(key);
++    for (const char *at = args; (at = strstr(at, key)) != NULL; at += length) {
++        if ((at == args || at[-1] == ' ') && (at[length] == 0 || at[length] == ' ')) {
++            return YES;
++        }
++    }
++    return NO;
++}
+ 
+ static BOOL initBLControl(id self, SEL command, long long mode) {
+     return originalInit(self, command, mode == 3 ? 1 : mode);
+ }
+ 
++static BOOL useSyncBrightness(id self, SEL command, id display) {
++    BOOL ios = originalUseSync(self, command, display);
++    if (ios && __atomic_fetch_add(&useSyncLogged, 1, __ATOMIC_RELAXED) < 16) {
++        os_log(OS_LOG_DEFAULT,
++               "[UniXNU backlight] useSyncBrightnessTransactionForDisplay: answered NO (iOS said YES) for display %{public}@",
++               display ? NSStringFromClass([display class]) : @"(nil)");
++    }
++    return NO;
++}
++
++static void disableSyncBrightnessTransaction(const char *image) {
++    if (bootArgSet("opd-bl-sync=1") || bootArgSet("oneios-bl-sync=1")) {
++        os_log(OS_LOG_DEFAULT, "[UniXNU backlight] opd-bl-sync=1: CoreBrightness keeps frame-synchronous brightness");
++        return;
++    }
++    SEL selector = sel_registerName("useSyncBrightnessTransactionForDisplay:");
++    Class found = Nil;
++    Class first = objc_getClass("BLControl");
++    if (first && class_getInstanceMethod(first, selector)) found = first;
++    unsigned count = 0;
++    const char **names = found ? NULL : objc_copyClassNamesForImage(image, &count);
++    for (unsigned i = 0; names && i < count && !found; i++) {
++        Class cls = objc_getClass(names[i]);
++        unsigned n = 0;
++        Method *methods = cls ? class_copyMethodList(cls, &n) : NULL;
++        for (unsigned j = 0; j < n && !found; j++) {
++            if (method_getName(methods[j]) == selector) found = cls;
++        }
++        free(methods);
++    }
++    free(names);
++    if (!found) {
++        os_log_error(OS_LOG_DEFAULT, "[UniXNU backlight] useSyncBrightnessTransactionForDisplay: class not found; inactive");
++        return;
++    }
++    const void *hookKey = (const void *)sel_registerName("opd_useSyncBrightnessHooked");
++    @synchronized(found) {
++        if (objc_getAssociatedObject(found, hookKey)) {
++            return;
++        }
++        Method method = class_getInstanceMethod(found, selector);
++        char rtype[16] = "";
++        char atype[16] = "";
++        if (method) {
++            method_getReturnType(method, rtype, sizeof(rtype));
++            method_getArgumentType(method, 2, atype, sizeof(atype));
++        }
++        if (!method || method_getNumberOfArguments(method) != 3 || !rtype[0] || !strchr("Bc", rtype[0]) || atype[0] != '@') {
++            os_log_error(OS_LOG_DEFAULT,
++                         "[UniXNU backlight] useSyncBrightnessTransactionForDisplay: ABI mismatch on %s (ret '%s', arg '%s'); inactive",
++                         class_getName(found), rtype, atype);
++            return;
++        }
++        originalUseSync = (BOOL (*)(id, SEL, id))method_setImplementation(method, (IMP)useSyncBrightness);
++        objc_setAssociatedObject(found, hookKey, @YES, OBJC_ASSOCIATION_RETAIN);
++        os_log(OS_LOG_DEFAULT,
++               "[UniXNU backlight] frame-synchronous brightness off (useSyncBrightnessTransactionForDisplay: of %s)",
++               class_getName(found));
++    }
++}
++
+ __attribute__((constructor)) static void start(void) {
+-    if (strcmp(getprogname(), "backboardd")) return;
++    const char *prog = getprogname();
++    if (!prog || strcmp(prog, "backboardd")) return;
+     @autoreleasepool {
+-        dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW);
++        static const char image[] = "/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness";
++        dlopen(image, RTLD_NOW);
+         Method method = class_getInstanceMethod(objc_getClass("BrightnessSystemInternal"), sel_registerName("initBLControl:"));
+         char type[16] = "";
+         if (method) method_getArgumentType(method, 2, type, sizeof(type));
+         if (!method || method_getNumberOfArguments(method) != 3 || !strchr("qQlL", type[0]) || !type[0]) {
+             NSLog(@"[UniXNU backlight] initBLControl: ABI mismatch; inactive");
+-            return;
++        } else {
++            originalInit = (BOOL (*)(id, SEL, long long))method_setImplementation(method, (IMP)initBLControl);
++            NSLog(@"[UniXNU backlight] physical brightness control selected");
+         }
+-        originalInit = (void *)method_setImplementation(method, (IMP)initBLControl);
+-        NSLog(@"[UniXNU backlight] physical brightness control selected");
++        disableSyncBrightnessTransaction(image);
+     }
+ }
+diff --git a/scripts/appsync/appinst.m b/scripts/appsync/appinst.m
+index 20dbee0..3ce6310 100644
+--- a/scripts/appsync/appinst.m
++++ b/scripts/appsync/appinst.m
+@@ -1,46 +1,186 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+-// Uses AppSync appinst's LSApplicationWorkspace install entry point.
++// Installs a decrypted/ad-hoc IPA on iPadOS 27 (24A446) via InstallCoordination
++// (IXAppInstallCoordinator + MIInstallOptions), falling back to LSApplicationWorkspace
++// on older OS versions where InstallCoordination simple SPI is absent.
+ #import <Foundation/Foundation.h>
+-#import <objc/runtime.h>
+ #import <dlfcn.h>
++#import <objc/message.h>
++#import <objc/runtime.h>
++#import <stdio.h>
++#import <sys/stat.h>
++#import <unistd.h>
+ 
+-@interface NSObject (UniXNUInstall)
+-+ (id)defaultWorkspace;
+-- (BOOL)installApplication:(NSURL *)url withOptions:(NSDictionary *)options error:(NSError **)error;
+-@end
++#ifndef APPINST_STAGING_ROOT
++#define APPINST_STAGING_ROOT "/private/var/tmp"
++#endif
+ 
+-int main(int argc, const char **argv) {
+-    @autoreleasepool {
+-        if (argc != 2 && argc != 3) {
+-            fprintf(stderr, "usage: unixnu-appinst [BUNDLE_ID] FILE.ipa\n");
+-            return 2;
++static BOOL installViaInstallCoordination(NSURL *ipaURL, NSString *bundleID, NSString **installedOut, NSError **errorOut) {
++#ifndef APPINST_HOST_TEST
++    dlopen("/System/Library/PrivateFrameworks/InstalledContentLibrary.framework/InstalledContentLibrary", RTLD_NOW);
++    dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation", RTLD_NOW);
++    dlopen("/System/Library/PrivateFrameworks/InstallCoordination.framework/InstallCoordination", RTLD_NOW);
++#endif
++    Class coordCls = objc_getClass("IXAppInstallCoordinator");
++    Class optCls   = objc_getClass("MIInstallOptions");
++    SEL installSel = sel_registerName("installApplication:consumeSource:options:completion:");
++    if (!coordCls || !optCls || !class_getClassMethod(coordCls, installSel)) {
++        return NO; // Signal caller to try legacy fallback
++    }
++
++    NSMutableDictionary *legacy = [NSMutableDictionary dictionaryWithDictionary:@{
++        @"PackageType": @"Customer",
++    }];
++    if (bundleID.length) legacy[@"CFBundleIdentifier"] = bundleID;
++
++    SEL legacyInitSel = sel_registerName("initWithLegacyOptionsDictionary:");
++    id opts = nil;
++    if ([optCls instancesRespondToSelector:legacyInitSel]) {
++        opts = ((id(*)(id, SEL, id))objc_msgSend)([optCls alloc], legacyInitSel, legacy);
++    }
++    if (!opts) opts = [optCls new];
++
++    SEL setTargetSel = sel_registerName("setInstallTargetType:");
++    if ([opts respondsToSelector:setTargetSel]) {
++        // 1 = MIInstallTargetTypeUser
++        ((void(*)(id, SEL, NSUInteger))objc_msgSend)(opts, setTargetSel, (NSUInteger)1);
++    }
++    SEL setUserInitSel = sel_registerName("setUserInitiated:");
++    if ([opts respondsToSelector:setUserInitSel]) {
++        ((void(*)(id, SEL, BOOL))objc_msgSend)(opts, setUserInitSel, YES);
++    }
++
++    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
++    __block NSString *gotID = nil;
++    __block NSError *gotErr = nil;
++
++    // On iPadOS 27 (24A446), completion is invoked as (NSString *bundleID, NSError *error).
++    // Handle (NSError *, nil) defensively as well in case an alternate ABI passes NSError first.
++    void (^completion)(id, id) = ^(id first, id second) {
++        if ([first isKindOfClass:[NSError class]]) {
++            gotErr = (NSError *)first;
++        } else {
++            if ([first isKindOfClass:[NSString class]]) gotID = (NSString *)first;
++            if ([second isKindOfClass:[NSError class]]) gotErr = (NSError *)second;
+         }
+-        dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW);
+-        Class cls = objc_getClass("LSApplicationWorkspace");
+-        if (![cls respondsToSelector:@selector(defaultWorkspace)]) return 3;
+-        id workspace = [cls defaultWorkspace];
+-        if (![workspace respondsToSelector:@selector(installApplication:withOptions:error:)]) return 3;
+-        NSFileManager *files = NSFileManager.defaultManager;
+-        NSString *directory = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+-        NSError *error = nil;
+-        if (![files createDirectoryAtPath:directory withIntermediateDirectories:NO
+-            attributes:@{NSFilePosixPermissions: @0755} error:&error]) {
+-            NSLog(@"%@", error); return 4;
++        dispatch_semaphore_signal(sem);
++    };
++
++    ((void(*)(id, SEL, id, BOOL, id, id))objc_msgSend)(coordCls, installSel, ipaURL, NO, opts, completion);
++    long timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_SEC)));
++    if (timedOut != 0) {
++        if (errorOut) {
++            *errorOut = [NSError errorWithDomain:@"org.unixnu.appinst"
++                                            code:60
++                                        userInfo:@{NSLocalizedDescriptionKey: @"InstallCoordination timed out after 300s"}];
+         }
+-        NSString *copy = [directory stringByAppendingPathComponent:@"install.ipa"];
+-        BOOL installed = NO;
+-        @try {
+-            // MobileInstallation may consume the input. Keep the caller's IPA.
+-            if ([files copyItemAtPath:@(argv[argc - 1]) toPath:copy error:&error])
+-                installed = [workspace installApplication:[NSURL fileURLWithPath:copy]
+-                    withOptions:argc == 3 ? @{@"CFBundleIdentifier": @(argv[1]), @"ApplicationType": @"User"} :
+-                        @{@"ApplicationType": @"User"} error:&error];
+-            if (!installed) NSLog(@"Install failed: %@", error);
+-        } @catch (NSException *exception) {
+-            NSLog(@"Install exception: %@", exception);
+-        } @finally {
+-            [files removeItemAtPath:directory error:NULL];
++        return YES; // Attempted IX path; do not silently mask timeout with legacy fallback
++    }
++
++    if (installedOut) *installedOut = gotID;
++    if (errorOut) *errorOut = gotErr;
++    return YES;
++}
++
++static BOOL installViaLegacyWorkspace(NSURL *ipaURL, NSString *bundleID, NSError **errorOut) {
++#ifndef APPINST_HOST_TEST
++    dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW);
++#endif
++    Class cls = objc_getClass("LSApplicationWorkspace");
++    SEL defaultSel = sel_registerName("defaultWorkspace");
++    SEL installSel = sel_registerName("installApplication:withOptions:error:");
++    if (!cls || ![cls respondsToSelector:defaultSel]) {
++        if (errorOut) {
++            *errorOut = [NSError errorWithDomain:@"org.unixnu.appinst"
++                                            code:3
++                                        userInfo:@{NSLocalizedDescriptionKey: @"Neither InstallCoordination nor LSApplicationWorkspace is available"}];
+         }
+-        return installed ? 0 : 1;
++        return NO;
++    }
++    id workspace = ((id(*)(id, SEL))objc_msgSend)(cls, defaultSel);
++    if (!workspace || ![workspace respondsToSelector:installSel]) {
++        if (errorOut) {
++            *errorOut = [NSError errorWithDomain:@"org.unixnu.appinst"
++                                            code:3
++                                        userInfo:@{NSLocalizedDescriptionKey: @"LSApplicationWorkspace installer selector unavailable"}];
++        }
++        return NO;
++    }
++    NSDictionary *options = bundleID.length
++        ? @{@"CFBundleIdentifier": bundleID, @"ApplicationType": @"User"}
++        : @{@"ApplicationType": @"User"};
++    return ((BOOL(*)(id, SEL, id, id, NSError **))objc_msgSend)(workspace, installSel, ipaURL, options, errorOut);
++}
++
++static int appinstRun(int argc, const char **argv) {
++    if (argc != 2 && argc != 3) {
++        fprintf(stderr, "usage: unixnu-appinst [BUNDLE_ID] FILE.ipa\n");
++        return 2;
++    }
++    NSString *bundleID = (argc == 3) ? @(argv[1]) : nil;
++    NSString *srcPath  = @(argv[argc - 1]);
++    NSFileManager *files = NSFileManager.defaultManager;
++    BOOL isDir = NO;
++    if (![files fileExistsAtPath:srcPath isDirectory:&isDir] || isDir) {
++        fprintf(stderr, "Install failed: file not found: %s\n", srcPath.UTF8String);
++        return 4;
++    }
++
++    // Stage in a world-traversable 0755 dir with 0644 file permissions so installcoordinationd
++    // and installd (UID 33 / _installd) can always read the copy while leaving the caller's IPA untouched.
++    NSString *stagingRoot = @(APPINST_STAGING_ROOT);
++    NSString *directory = [stagingRoot stringByAppendingPathComponent:
++                           [NSString stringWithFormat:@"unixnu-appinst-%@", NSUUID.UUID.UUIDString]];
++    NSError *error = nil;
++    if (![files createDirectoryAtPath:directory withIntermediateDirectories:YES
++                           attributes:@{NSFilePosixPermissions: @0755} error:&error]) {
++        fprintf(stderr, "Install failed: %s\n", error.description.UTF8String);
++        return 4;
++    }
++    (void)chmod(directory.fileSystemRepresentation, 0755);
++
++    NSString *copyPath = [directory stringByAppendingPathComponent:@"install.ipa"];
++    BOOL installed = NO;
++    NSString *installedID = nil;
++    @try {
++        if (![files copyItemAtPath:srcPath toPath:copyPath error:&error]) {
++            fprintf(stderr, "Install failed: %s\n", error.description.UTF8String);
++            return 4;
++        }
++        (void)chmod(copyPath.fileSystemRepresentation, 0644);
++        NSURL *copyURL = [NSURL fileURLWithPath:copyPath];
++
++        BOOL usedIX = installViaInstallCoordination(copyURL, bundleID, &installedID, &error);
++        if (usedIX) {
++            installed = (error == nil);
++        } else {
++            installed = installViaLegacyWorkspace(copyURL, bundleID, &error);
++        }
++        if (installed) {
++            if (installedID.length) {
++                printf("Installed: %s\n", installedID.UTF8String);
++            } else if (bundleID.length) {
++                printf("Installed: %s\n", bundleID.UTF8String);
++            } else {
++                printf("Installed: %s\n", srcPath.lastPathComponent.UTF8String);
++            }
++        } else {
++            fprintf(stderr, "Install failed: %s\n", error ? error.description.UTF8String : "unknown error");
++        }
++    } @catch (NSException *exception) {
++        fprintf(stderr, "Install exception: %s: %s\n",
++                exception.name.UTF8String ?: "NSException",
++                exception.reason.UTF8String ?: "unknown");
++        installed = NO;
++    } @finally {
++        [files removeItemAtPath:directory error:NULL];
++    }
++    return installed ? 0 : 1;
++}
++
++#ifndef APPINST_HOST_TEST
++int main(int argc, const char **argv) {
++    @autoreleasepool {
++        return appinstRun(argc, argv);
+     }
+ }
++#endif
+diff --git a/scripts/appsync/build.py b/scripts/appsync/build.py
+index 3164733..4babd8a 100644
+--- a/scripts/appsync/build.py
++++ b/scripts/appsync/build.py
+@@ -29,6 +29,24 @@ PINS = {
+     SPRINGBOARD + '/SpringBoard': ('coreservices/SpringBoard.app/SpringBoard', '85dfb1b386ee009dfc0b7eb914c66aa7646d062254d18881a99647b55d7ffaee'),
+ }
+ MACHO = (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf')
++APPINST_ENTITLEMENTS = {
++    'application-identifier': 'org.unixnu.appinst',
++    'platform-application': True,
++    'com.apple.private.security.no-sandbox': True,
++    'com.apple.private.InstallCoordination.allowed': True,
++    'com.apple.private.mobileinstall.allowedSPI': [
++        'Install',
++        'InstallForLaunchServices',
++        'InstallForInstallCoordination',
++        'Uninstall',
++        'Lookup',
++    ],
++    'com.apple.usermanagerd.persona.fetch': True,
++    'com.apple.security.exception.mach-lookup.global-name': [
++        'com.apple.mobile.installd',
++        'com.apple.installcoordinationd',
++    ],
++}
+ 
+ 
+ def run(*args, capture=False):
+@@ -63,6 +81,22 @@ def sign(path, identifier=None, entitlement_file=None):
+     run('codesign', '--verify', '--strict', path)
+ 
+ 
++def build_appinst(output_bin, work, flags=None):
++    if flags is None:
++        sdk = run('xcrun', '--sdk', 'iphoneos', '--show-sdk-path', capture=True).stdout.strip()
++        flags = ['-target', 'arm64e-apple-ios27.0', '-isysroot', sdk, '-fobjc-arc', '-O2',
++                 '-Wall', '-Wextra', '-Werror', '-framework', 'Foundation']
++    output_bin.parent.mkdir(parents=True, exist_ok=True)
++    run('xcrun', 'clang', *flags, ROOT / 'appinst.m', '-o', output_bin)
++    output_bin.chmod(0o755)
++    entitlement_file = work / 'appinst-entitlements.plist'
++    entitlement_file.write_bytes(plistlib.dumps(APPINST_ENTITLEMENTS))
++    sign(output_bin, 'org.unixnu.appinst', entitlement_file)
++    if entitlements(output_bin) != APPINST_ENTITLEMENTS:
++        raise ValueError('unixnu-appinst entitlements mismatch after codesign')
++    return dict(details(output_bin), sha256=sha(output_bin))
++
++
+ def build(os_root, output):
+     output.mkdir(parents=True, exist_ok=True)
+     (output / 'report.json').unlink(missing_ok=True)
+@@ -85,13 +119,7 @@ def build(os_root, output):
+         signing = signer.build(work / 'lib' / signer.LIBRARY)
+         sign(work / 'lib' / signer.LIBRARY, 'org.unixnu.ldid')
+         shutil.copytree(Path(signing['cache']) / 'licenses', work / 'libexec/appsync-licenses')
+-        run('xcrun', 'clang', *flags, ROOT / 'appinst.m', '-o', work / 'libexec/unixnu-appinst')
+-        entitlement_file = work / 'appinst-entitlements.plist'
+-        entitlement_file.write_bytes(plistlib.dumps({
+-            'application-identifier': 'org.unixnu.appinst', 'platform-application': True,
+-            'com.apple.private.mobileinstall.allowedSPI': ['Install', 'InstallForLaunchServices'],
+-            'com.apple.security.exception.mach-lookup.global-name': ['com.apple.mobile.installd']}))
+-        sign(work / 'libexec/unixnu-appinst', 'org.unixnu.appinst', entitlement_file)
++        build_appinst(work / 'libexec/unixnu-appinst', work, flags)
+         # Sign complete bundles so Info.plist and resource envelopes remain
+         # consistent when the copies appear at their original system paths.
+         for source, dest in ((HELPER, 'helper'), (SPRINGBOARD, SPRINGBOARD_COPY)):
+@@ -139,7 +167,18 @@ def build(os_root, output):
+ 
+ if __name__ == '__main__':
+     parser = argparse.ArgumentParser(description=__doc__)
+-    parser.add_argument('--os-root', type=Path, required=True)
++    parser.add_argument('--os-root', type=Path)
+     parser.add_argument('--output', type=Path, required=True)
++    parser.add_argument('--appinst-only', action='store_true',
++                        help='Build and sign only libexec/unixnu-appinst into --output (no OS mount required)')
+     args = parser.parse_args()
+-    build(args.os_root.resolve(), args.output.resolve())
++    if args.appinst_only:
++        out_dir = args.output.resolve()
++        out_dir.mkdir(parents=True, exist_ok=True)
++        with tempfile.TemporaryDirectory(prefix='appinst-') as td:
++            info = build_appinst(out_dir / 'unixnu-appinst', Path(td))
++        print(f"Built unixnu-appinst: cdhash={info['cdhash']} sha256={info['sha256']} -> {out_dir / 'unixnu-appinst'}")
++    else:
++        if not args.os_root:
++            parser.error('--os-root is required unless --appinst-only is set')
++        build(args.os_root.resolve(), args.output.resolve())
+diff --git a/scripts/data/adreno-compiler-inputs.json b/scripts/data/adreno-compiler-inputs.json
+index cb8951b..5405728 100644
+--- a/scripts/data/adreno-compiler-inputs.json
++++ b/scripts/data/adreno-compiler-inputs.json
+@@ -81,7 +81,8 @@
+     "patches/mesa/turnip-m49-r21-and-abi-fixes.patch",
+     "patches/mesa/mesa-darwin-os-misc-sysctl.patch",
+     "patches/mesa/turnip-darwin-fence-watcher-qos.patch",
+-    "patches/mesa/ir3-no-salu-unfusing-loop-fmad.patch"
++    "patches/mesa/ir3-no-salu-unfusing-loop-fmad.patch",
++    "patches/mesa/turnip-no-disk-cache-echo-on-load.patch"
+   ],
+   "integer_fma_reference": {
+     "repository": "https://github.com/ucb-bar/berkeley-softfloat-3",
+diff --git a/scripts/unixnu/devicetree.py b/scripts/unixnu/devicetree.py
+index 398af9b..0a12d8b 100644
+--- a/scripts/unixnu/devicetree.py
++++ b/scripts/unixnu/devicetree.py
+@@ -409,9 +409,19 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
+     if len(set(names)) != len(names):
+         raise Error('Exported ADT hardware names must be unique')
+     base, size = arm_io_window(hardware)
+-    children.append(node('arm-io', [('device_type', b'arm-io\0'), ('#address-cells', struct.pack('<I', 2)),
+-                         ('#size-cells', struct.pack('<I', 2)), ('ranges', struct.pack('<QQQ', 0, base, size))],
+-                         [node(name, hardware_properties(entry, handles, base)) for name, entry in zip(names, hardware)]))
++    arm_io_props = [('device_type', b'arm-io\0'), ('#address-cells', struct.pack('<I', 2)),
++                    ('#size-cells', struct.pack('<I', 2)), ('ranges', struct.pack('<QQQ', 0, base, size))]
++    arm_io_table = platform.get('arm-io', {})
++    arm_io_props += typed_properties({kind: value for kind, value in arm_io_table.items() if kind in PROPERTY_TYPES})
++    arm_io_extra_names = [child for child in arm_io_table if child not in PROPERTY_TYPES]
++    for child in arm_io_extra_names:
++        if not isinstance(arm_io_table[child], dict):
++            raise Error(f'ADT node arm-io: {child} is neither a property type nor a child node')
++        if child in names:
++            raise Error(f'ADT node arm-io: configured child {child} collides with FDT hardware node')
++    arm_io_extra = [platform_node(child, arm_io_table[child]) for child in arm_io_extra_names]
++    children.append(node('arm-io', arm_io_props,
++                         [node(name, hardware_properties(entry, handles, base)) for name, entry in zip(names, hardware)] + arm_io_extra))
+     for name in ('defaults', 'options', 'product', 'buttons'):
+         if name in platform or name in ('defaults', 'options', 'product'):
+             children.append(platform_node(name, platform.get(name, {})))
+diff --git a/tests/macos/test_software_aes_selectors.py b/tests/macos/test_software_aes_selectors.py
+index 7f671fd..1065c43 100644
+--- a/tests/macos/test_software_aes_selectors.py
++++ b/tests/macos/test_software_aes_selectors.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Host ASan+UBSan tests for SoftwareAES 0x899/0x8a4 key derivation and telemetry."""
++"""Host ASan+UBSan tests for SoftwareAES UID1 selectors (0x899..0x8a4), ECB ops 2/3, and telemetry."""
+ from pathlib import Path
+ import hashlib
+ import subprocess
+@@ -126,10 +126,24 @@ public:
+     'IOKit/IOLib.h': r'''#pragma once
+ #include <cstdlib>
+ #include <cstdint>
++#include <cstdarg>
++#include <cstdio>
++#include <string>
++#include <vector>
+ 
+ inline void *IOMalloc(size_t n) { return std::malloc(n); }
+ inline void IOFree(void *p, size_t) { std::free(p); }
+ inline uint64_t mach_absolute_time() { static uint64_t t = 100; t += 25; return t; }
++extern std::vector<std::string> gIOLogLines;
++inline void IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++inline void IOLog(const char *fmt, ...) {
++  char buf[256];
++  va_list ap;
++  va_start(ap, fmt);
++  std::vsnprintf(buf, sizeof(buf), fmt, ap);
++  va_end(ap);
++  gIOLogLines.emplace_back(buf);
++}
+ ''',
+     'IOKit/IODeviceTreeSupport.h': r'''#pragma once
+ #include <IOKit/IOService.h>
+@@ -192,6 +206,7 @@ HARNESS_MAIN = r'''
+ 
+ #include "NativeAES.cpp"
+ 
++std::vector<std::string> gIOLogLines;
+ size_t gCcClearLastLen = 0;
+ size_t gCcClearKeyDataCount = 0;
+ static_assert(sizeof(IOAESKeyData) == 40, "IOAESKeyData size matches cc_clear probe");
+@@ -292,96 +307,165 @@ int main() {
+   IOService dummyProvider;
+   assert(provider->start(&dummyProvider));
+   assert(native_aes_kat_status == 1);
++  assert(native_aes_interface_status == 1);
+   assert(native_aes_registered == 1);
++  assert(native_aes_completed == 3);
++  assert(native_aes_unsupported_key == 1);
+   assert(native_aes_last_unsupported_selector == 0);
+   assert(provider->softwareKeysOnly);
++  // KAT deliberate refusal (2001) before registration must NOT emit IOLog noise.
++  assert(gIOLogLines.empty());
++
++  struct SelectorSpec {
++    uint32_t selector;
++    const char *label;
++    bool isNonce;
++  };
++  const SelectorSpec kUidSelectors[] = {
++    { 0x899, "UniXNU software AES key 0x899", false },
++    { 0x89b, "UniXNU software AES key 0x89b", false },
++    { 0x89c, "UniXNU software AES key 0x89c", false },
++    { 0x89d, "UniXNU software AES key 0x89d", false },
++    { 0x8a0, "UniXNU software AES key 0x8a0", false },
++    { 0x8a3, "UniXNU software AES key 0x8a3", false },
++    { 0x8a4, "UniXNU software AES key 0x8a4", true  },
++  };
+ 
+   // Selector support matrix without unique-chip-id: derived selectors stay unsupported
+   assert(provider->isKeySupported(0));
+-  assert(!provider->isKeySupported(0x899));
+-  assert(!provider->isKeySupported(0x8a4));
++  for (const auto &spec : kUidSelectors) {
++    assert(!provider->isKeySupported(spec.selector));
++  }
+   assert(!provider->isKeySupported(0x8a1));
+   assert(!provider->isKeySupported(1000));
+   assert(!provider->isKeySupported(1001));
+   assert(!provider->isKeySupported(2000));
+   assert(!provider->isKeySupported(2001));
+ 
+-  // Valid non-zero chip ID enables 0x899/0x8a4 capability reporting and derivation
++  // Valid non-zero chip ID enables all 7 UID1 selectors while keeping GID1 (0x8a1) and raw HW keys refused
+   const uint64_t kChip = 0x1122334455667788ULL;
+   setChipU64(kChip);
+-  assert(provider->isKeySupported(0x899));
+-  assert(provider->isKeySupported(0x8a4));
++  for (const auto &spec : kUidSelectors) {
++    assert(provider->isKeySupported(spec.selector));
++  }
+   assert(!provider->isKeySupported(0x8a1));
+-  std::vector<uint8_t> plain(4160), cipher899(4160), roundtrip(4160), cipher8a4(4160);
++  assert(!provider->isKeySupported(1000));
++  assert(!provider->isKeySupported(1001));
++  assert(!provider->isKeySupported(2000));
++  assert(!provider->isKeySupported(2001));
++
++  std::vector<uint8_t> plain(4160), roundtrip(4160);
+   for (size_t i = 0; i < plain.size(); ++i) plain[i] = static_cast<uint8_t>((i * 37 + 11) & 0xff);
+ 
+   IOAESIV iv = {}, ivOrig = {};
+   for (unsigned i = 0; i < 16; ++i) ivOrig.bytes[i] = static_cast<unsigned char>(0xa0 + i);
+-  iv = ivOrig;
+ 
+-  IOAESKeyData key899 = {};
+-  key899.bits = 128;
+-  key899.selector = 0x899;
+-  uint32_t before899 = native_aes_fairplay_key_uses;
+-  assert(provider->performAES(plain.data(), cipher899.data(), kernel_task, plain.size(),
+-                              &iv, IOAESEncrypt, &key899, nullptr, nullptr) == kIOReturnSuccess);
+-  assert(native_aes_fairplay_key_uses == before899 + 1);
+-  assert(std::memcmp(iv.bytes, cipher899.data() + plain.size() - 16, 16) == 0);
+-
+-  // Verify exact expected key formula: SHA256("UniXNU software AES key 0x899\0" || le64(chip))[0:16]
+-  unsigned char expectedDigest899[32];
+-  {
+-    CC_SHA256_CTX cctx;
+-    CC_SHA256_Init(&cctx);
+-    const char label899[] = "UniXNU software AES key 0x899";
+-    CC_SHA256_Update(&cctx, label899, sizeof(label899));
+-    CC_SHA256_Update(&cctx, &kChip, sizeof(kChip));
+-    CC_SHA256_Final(expectedDigest899, &cctx);
++  // Verify exact SHA-256 key formula, CBC roundtrip, counters, and pairwise domain separation for all 7 UID1 selectors
++  std::vector<std::vector<uint8_t>> ciphers;
++  for (const auto &spec : kUidSelectors) {
++    IOAESKeyData k = {};
++    k.bits = 128;
++    k.selector = spec.selector;
++    std::vector<uint8_t> cipher(plain.size());
++    iv = ivOrig;
++    const uint32_t beforeFp = native_aes_fairplay_key_uses;
++    const uint32_t beforeNonce = native_aes_nonce_key_uses;
++    assert(provider->performAES(plain.data(), cipher.data(), kernel_task, plain.size(),
++                                &iv, IOAESEncrypt, &k, nullptr, nullptr) == kIOReturnSuccess);
++    if (spec.isNonce) {
++      assert(native_aes_nonce_key_uses == beforeNonce + 1);
++      assert(native_aes_fairplay_key_uses == beforeFp);
++    } else {
++      assert(native_aes_fairplay_key_uses == beforeFp + 1);
++      assert(native_aes_nonce_key_uses == beforeNonce);
++    }
++    assert(std::memcmp(iv.bytes, cipher.data() + plain.size() - 16, 16) == 0);
++
++    // Exact key formula: SHA256("<label>\0" || le64(chip))[0:16]
++    unsigned char expectedDigest[32];
++    {
++      CC_SHA256_CTX cctx;
++      CC_SHA256_Init(&cctx);
++      CC_SHA256_Update(&cctx, spec.label, static_cast<CC_LONG>(std::strlen(spec.label) + 1));
++      CC_SHA256_Update(&cctx, &kChip, sizeof(kChip));
++      CC_SHA256_Final(expectedDigest, &cctx);
++    }
++    std::vector<uint8_t> refCipher(plain.size());
++    size_t moved = 0;
++    assert(CCCrypt(kCCEncrypt, kCCAlgorithmAES, 0, expectedDigest, 16, ivOrig.bytes,
++                   plain.data(), plain.size(), refCipher.data(), refCipher.size(), &moved) == kCCSuccess);
++    assert(cipher == refCipher);
++
++    // CBC decrypt roundtrip
++    iv = ivOrig;
++    std::fill(roundtrip.begin(), roundtrip.end(), 0);
++    assert(provider->performAES(cipher.data(), roundtrip.data(), kernel_task, plain.size(),
++                                &iv, IOAESDecrypt, &k, nullptr, nullptr) == kIOReturnSuccess);
++    assert(roundtrip == plain);
++
++    // Pairwise domain separation across all 7 selectors
++    for (const auto &prev : ciphers) {
++      assert(cipher != prev);
++    }
++    ciphers.push_back(std::move(cipher));
+   }
+-  std::vector<uint8_t> refCipher899(plain.size());
+-  size_t moved = 0;
+-  assert(CCCrypt(kCCEncrypt, kCCAlgorithmAES, 0, expectedDigest899, 16, ivOrig.bytes,
+-                 plain.data(), plain.size(), refCipher899.data(), refCipher899.size(), &moved) == kCCSuccess);
+-  assert(cipher899 == refCipher899);
+ 
+-  // Decrypt roundtrip with 0x899
+-  iv = ivOrig;
+-  assert(provider->performAES(cipher899.data(), roundtrip.data(), kernel_task, plain.size(),
+-                              &iv, IOAESDecrypt, &key899, nullptr, nullptr) == kIOReturnSuccess);
+-  assert(roundtrip == plain);
+-  assert(native_aes_fairplay_key_uses == before899 + 2);
+-
+-  // Verify 0x8a4 regression compatibility & domain separation against 0x899
+-  IOAESKeyData key8a4 = {};
+-  key8a4.bits = 128;
+-  key8a4.selector = 0x8a4;
+-  iv = ivOrig;
+-  uint32_t before8a4 = native_aes_nonce_key_uses;
+-  assert(provider->performAES(plain.data(), cipher8a4.data(), kernel_task, plain.size(),
+-                              &iv, IOAESEncrypt, &key8a4, nullptr, nullptr) == kIOReturnSuccess);
+-  assert(native_aes_nonce_key_uses == before8a4 + 1);
+-  assert(cipher8a4 != cipher899);
+-
+-  unsigned char expectedDigest8a4[32];
++  // Verify AES-ECB operations 2 (encrypt) and 3 (decrypt) as used by FairPlayIOKit::getEncryptedSeedSegment
+   {
+-    CC_SHA256_CTX cctx;
+-    CC_SHA256_Init(&cctx);
+-    const char label8a4[] = "UniXNU software AES key 0x8a4";
+-    CC_SHA256_Update(&cctx, label8a4, sizeof(label8a4));
+-    CC_SHA256_Update(&cctx, &kChip, sizeof(kChip));
+-    CC_SHA256_Final(expectedDigest8a4, &cctx);
++    // 1) Raw key (selector=0) ECB with iv == nullptr and multi-block NIST data
++    IOAESKeyData rawKey = {128, {0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,
++                                 0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c}, 0};
++    std::vector<uint8_t> ecbOut(64), ecbDec(64), refEcb(64);
++    assert(provider->performAES(plain.data(), ecbOut.data(), kernel_task, 64,
++                                nullptr, static_cast<IOAESOperation>(2), &rawKey, nullptr, nullptr) == kIOReturnSuccess);
++    size_t moved = 0;
++    assert(CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode, rawKey.bytes, 16, nullptr,
++                   plain.data(), 64, refEcb.data(), refEcb.size(), &moved) == kCCSuccess);
++    assert(ecbOut == refEcb);
++    assert(provider->performAES(ecbOut.data(), ecbDec.data(), kernel_task, 64,
++                                nullptr, static_cast<IOAESOperation>(3), &rawKey, nullptr, nullptr) == kIOReturnSuccess);
++    assert(std::memcmp(ecbDec.data(), plain.data(), 64) == 0);
++
++    // 2) Selector 0x89d ECB encrypt/decrypt (op=2 / op=3) with non-null IV left untouched
++    IOAESKeyData key89d = {};
++    key89d.bits = 128;
++    key89d.selector = 0x89d;
++    iv = ivOrig;
++    assert(provider->performAES(plain.data(), ecbOut.data(), kernel_task, 64,
++                                &iv, static_cast<IOAESOperation>(2), &key89d, nullptr, nullptr) == kIOReturnSuccess);
++    assert(std::memcmp(iv.bytes, ivOrig.bytes, 16) == 0); // ECB must not mutate IV
++    unsigned char digest89d[32];
++    {
++      CC_SHA256_CTX cctx;
++      CC_SHA256_Init(&cctx);
++      const char lbl[] = "UniXNU software AES key 0x89d";
++      CC_SHA256_Update(&cctx, lbl, sizeof(lbl));
++      CC_SHA256_Update(&cctx, &kChip, sizeof(kChip));
++      CC_SHA256_Final(digest89d, &cctx);
++    }
++    assert(CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode, digest89d, 16, nullptr,
++                   plain.data(), 64, refEcb.data(), refEcb.size(), &moved) == kCCSuccess);
++    assert(ecbOut == refEcb);
++    assert(provider->performAES(ecbOut.data(), ecbDec.data(), kernel_task, 64,
++                                &iv, static_cast<IOAESOperation>(3), &key89d, nullptr, nullptr) == kIOReturnSuccess);
++    assert(std::memcmp(ecbDec.data(), plain.data(), 64) == 0);
++    assert(std::memcmp(iv.bytes, ivOrig.bytes, 16) == 0);
++
++    // 3) CBC with iv == nullptr must still return kIOReturnBadArgument
++    assert(provider->performAES(plain.data(), ecbOut.data(), kernel_task, 64,
++                                nullptr, IOAESEncrypt, &rawKey, nullptr, nullptr) == kIOReturnBadArgument);
+   }
+-  std::vector<uint8_t> refCipher8a4(plain.size());
+-  assert(CCCrypt(kCCEncrypt, kCCAlgorithmAES, 0, expectedDigest8a4, 16, ivOrig.bytes,
+-                 plain.data(), plain.size(), refCipher8a4.data(), refCipher8a4.size(), &moved) == kCCSuccess);
+-  assert(cipher8a4 == refCipher8a4);
+ 
+-  // Review Focus #1: zero or short or missing unique-chip-id must refuse 0x899 and report unsupported
++  // Review Focus #1: zero or short or missing unique-chip-id must refuse derived selectors and report unsupported
+   std::vector<uint8_t> untouched(64, 0x5a);
+   const std::vector<uint8_t> sentinel(64, 0x5a);
++  IOAESKeyData key899 = {};
++  key899.bits = 128;
++  key899.selector = 0x899;
+   setChipU64(0);
+-  assert(!provider->isKeySupported(0x899));
+-  assert(!provider->isKeySupported(0x8a4));
++  for (const auto &spec : kUidSelectors) {
++    assert(!provider->isKeySupported(spec.selector));
++  }
+   uint32_t unsupBefore = native_aes_unsupported_key;
+   native_aes_last_unsupported_selector = 0;
+   iv = ivOrig;
+@@ -393,6 +477,7 @@ int main() {
+ 
+   gChipIdBytes.assign(4, 0x11); // < 8 bytes
+   assert(!provider->isKeySupported(0x899));
++  assert(!provider->isKeySupported(0x89d));
+   assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 64,
+                               &iv, IOAESEncrypt, &key899, nullptr, nullptr) == kIOReturnUnsupported);
+   assert(native_aes_unsupported_key == unsupBefore + 2);
+@@ -405,28 +490,41 @@ int main() {
+   assert(native_aes_unsupported_key == unsupBefore + 3);
+   assert(native_aes_last_unsupported_selector == 0x899);
+ 
+-  // Early-return error path after deriving 0x899 must still scrub derived key on stack
++  // Early-return error path after deriving 0x89d must still scrub derived key on stack
+   setChipU64(kChip);
++  IOAESKeyData key89d = {};
++  key89d.bits = 128;
++  key89d.selector = 0x89d;
+   auto *inDesc = IOMemoryDescriptor::withAddressRange(reinterpret_cast<mach_vm_address_t>(plain.data()), 64, kIODirectionOut, kernel_task);
+   auto *outDesc = IOMemoryDescriptor::withAddressRange(reinterpret_cast<mach_vm_address_t>(untouched.data()), 64, kIODirectionIn, kernel_task);
+   size_t clearsBefore = gCcClearKeyDataCount;
+-  assert(provider->performAES(inDesc, outDesc, 64, &iv, IOAESEncrypt, &key899, 128, 0, nullptr, nullptr) == kIOReturnBadArgument);
++  assert(provider->performAES(inDesc, outDesc, 64, &iv, IOAESEncrypt, &key89d, 128, 0, nullptr, nullptr) == kIOReturnBadArgument);
+   assert(gCcClearKeyDataCount > clearsBefore);
+   inDesc->release();
+   outDesc->release();
+ 
+-  // Review Focus #2: 0x899 with non-128-bit length (bits = 256) must fail with kIOReturnUnsupported
+-  setChipU64(kChip);
+-  IOAESKeyData wide899 = {};
+-  wide899.bits = 256;
+-  wide899.selector = 0x899;
++  // Review Focus #2: derived selector with non-128-bit length (bits = 256) must fail with kIOReturnUnsupported
++  IOAESKeyData wide89d = {};
++  wide89d.bits = 256;
++  wide89d.selector = 0x89d;
+   native_aes_last_unsupported_selector = 0;
+   assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 64,
+-                              &iv, IOAESEncrypt, &wide899, nullptr, nullptr) == kIOReturnUnsupported);
+-  assert(native_aes_last_unsupported_selector == 0x899);
++                              &iv, IOAESEncrypt, &wide89d, nullptr, nullptr) == kIOReturnUnsupported);
++  assert(native_aes_last_unsupported_selector == 0x89d);
+   assert(untouched == sentinel);
+ 
+-  // GID1 (0x8a1 = 2209) and raw UID (2000) must stay rejected and record selector
++  // Unsupported operation (op=4 CTR) with valid selector 0x89d must fail without incrementing fairplay uses
++  gIOLogLines.clear();
++  uint32_t fpBeforeOp4 = native_aes_fairplay_key_uses;
++  native_aes_last_unsupported_selector = 0;
++  assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 64,
++                              &iv, static_cast<IOAESOperation>(4), &key89d, nullptr, nullptr) == kIOReturnUnsupported);
++  assert(native_aes_fairplay_key_uses == fpBeforeOp4);
++  assert(native_aes_last_unsupported_selector == 0x89d);
++  assert(gIOLogLines.size() == 1);
++  assert(gIOLogLines[0].find("selector=0x89d op=4 bits=128") != std::string::npos);
++
++  // GID1 (0x8a1 = 2209) and raw UID (2000) must stay rejected and emit IOLog exactly once per (selector, op, bits)
+   IOAESKeyData gidKey = {};
+   gidKey.bits = 128;
+   gidKey.selector = 0x8a1;
+@@ -434,15 +532,30 @@ int main() {
+                               &iv, IOAESEncrypt, &gidKey, nullptr, nullptr) == kIOReturnUnsupported);
+   assert(native_aes_last_unsupported_selector == 0x8a1);
+   assert(untouched == sentinel);
++  assert(gIOLogLines.size() == 2);
++  assert(gIOLogLines[1].find("selector=0x8a1 op=0 bits=128") != std::string::npos);
++
++  // Repeat exact same (0x8a1, op=0, bits=128) -> must NOT emit duplicate IOLog line
++  assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 64,
++                              &iv, IOAESEncrypt, &gidKey, nullptr, nullptr) == kIOReturnUnsupported);
++  assert(gIOLogLines.size() == 2);
++
++  // Different op (0x8a1, op=3 ECB) -> logs once for the new tuple
++  assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 64,
++                              &iv, static_cast<IOAESOperation>(3), &gidKey, nullptr, nullptr) == kIOReturnUnsupported);
++  assert(gIOLogLines.size() == 3);
++  assert(gIOLogLines[2].find("selector=0x8a1 op=3 bits=128") != std::string::npos);
+ 
+   gidKey.selector = 2000;
+   assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 64,
+                               &iv, IOAESEncrypt, &gidKey, nullptr, nullptr) == kIOReturnUnsupported);
+   assert(native_aes_last_unsupported_selector == 2000);
+   assert(untouched == sentinel);
++  assert(gIOLogLines.size() == 4);
++  assert(gIOLogLines[3].find("selector=0x7d0 op=0 bits=128") != std::string::npos);
+ 
+   provider->release();
+-  std::puts("PASS: SoftwareAES 0x899/0x8a4 selectors and unsupported telemetry");
++  std::puts("PASS: SoftwareAES UID1 selectors (0x899..0x8a4), ECB ops 2/3, and once-per-selector telemetry");
+   return 0;
+ }
+ '''
+@@ -473,7 +586,7 @@ class SoftwareAesSelectorTests(unittest.TestCase):
+             self.assertEqual(build.returncode, 0, f'compile failed:\n{build.stderr}')
+             run = subprocess.run([str(exe)], capture_output=True, text=True)
+             self.assertEqual(run.returncode, 0, f'run failed:\n{run.stdout}\n{run.stderr}')
+-            self.assertIn('PASS: SoftwareAES 0x899/0x8a4 selectors', run.stdout)
++            self.assertIn('PASS: SoftwareAES UID1 selectors', run.stdout)
+ 
+ 
+ if __name__ == '__main__':
+diff --git a/patches/mesa/turnip-no-disk-cache-echo-on-load.patch b/patches/mesa/turnip-no-disk-cache-echo-on-load.patch
+new file mode 100644
+index 0000000..6287bbc
+--- /dev/null
++++ b/patches/mesa/turnip-no-disk-cache-echo-on-load.patch
+@@ -0,0 +1,25 @@
++diff --git a/src/vulkan/runtime/vk_pipeline_cache.c b/src/vulkan/runtime/vk_pipeline_cache.c
++index 97f184c..84084f5 100644
++--- a/src/vulkan/runtime/vk_pipeline_cache.c
+++++ b/src/vulkan/runtime/vk_pipeline_cache.c
++@@ -597,9 +597,18 @@ vk_pipeline_cache_load(struct vk_pipeline_cache *cache,
++       const struct vk_pipeline_cache_object_ops *ops =
++          find_ops_for_type(cache->base.device->physical, type);
++ 
+++      /* Objects loaded from pInitialData already come from a persisted
+++       * VkPipelineCache blob on disk (e.g. metal2vulkan's primed
+++       * pipelines-<hash>). Echoing thousands of precompiled shaders back
+++       * through disk_cache_put() saturates Mesa's disk$0..3 threads with
+++       * redundant zlib+UFS writes on every process start; genuinely new
+++       * shaders still populate disk_cache via vk_pipeline_cache_add_object().
+++       */
++       struct vk_pipeline_cache_object *object =
++-         vk_pipeline_cache_create_and_insert_object(cache, key_data, key_size,
++-                                                    data, data_size, ops);
+++         vk_pipeline_cache_object_deserialize(cache, key_data, key_size,
+++                                              data, data_size, ops);
+++      if (object != NULL)
+++         object = vk_pipeline_cache_insert_object(cache, object);
++ 
++       if (object == NULL) {
++          vk_pipeline_cache_log(cache, "Failed to load pipeline cache object");

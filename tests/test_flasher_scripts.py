@@ -50,6 +50,7 @@ extract_fw = load_module("extract_vendor_fw.py")
 extract_ipsw = load_module("extract_ipsw_ipados27.py")
 extract_esp = load_module("extract_esp_kit.py")
 grow_seed = load_module("grow_data_seed.py")
+apply_b50 = load_module("apply_build50_patches.py")
 
 
 def cp(stdout: str = "", stderr: str = "", rc: int = 0) -> subprocess.CompletedProcess[str]:
@@ -1729,6 +1730,199 @@ class TestGrowDataSeed(unittest.TestCase):
             self.assertFalse(out_p.exists())
 
 
+class TestApplyBuild50Patches(unittest.TestCase):
+    def _init_git_repo(self, repo_dir: Path, files: dict[str, str]) -> str:
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        for rel, content in files.items():
+            fp = repo_dir / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+        env = dict(os.environ)
+        env.update({
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        })
+        subprocess.run(["git", "-C", str(repo_dir), "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "commit", "-m", "base"],
+            check=True,
+            capture_output=True,
+            env=env,
+        )
+        return subprocess.check_output(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True
+        ).strip()
+
+    def _make_temp_patchset(self, td: Path):
+        ws = td / "ws"
+        pdir = td / "patches"
+        pdir.mkdir(parents=True, exist_ok=True)
+
+        root_base = self._init_git_repo(ws, {"hello.txt": "line1\nline2\n"})
+        sub_dir = ws / "work" / "sub"
+        sub_base = self._init_git_repo(sub_dir, {"sub.c": "int x = 1;\n"})
+
+        # Build two real unified patches (root modifies hello.txt + adds new.txt; sub modifies sub.c)
+        (ws / "hello.txt").write_text("line1\nline2-patched\n", encoding="utf-8")
+        root_diff = subprocess.check_output(["git", "-C", str(ws), "diff", "HEAD"], text=True)
+        (ws / "hello.txt").write_text("line1\nline2\n", encoding="utf-8")
+        new_file_patch = (
+            "diff --git a/added.txt b/added.txt\n"
+            "new file mode 100644\n"
+            "index 0000000..e69de29\n"
+            "--- /dev/null\n"
+            "+++ b/added.txt\n"
+            "@@ -0,0 +1,1 @@\n"
+            "+brand new file\n"
+        )
+        root_patch_bytes = (root_diff + new_file_patch).encode("utf-8")
+        (pdir / "root.patch").write_bytes(root_patch_bytes)
+
+        (sub_dir / "sub.c").write_text("int x = 50;\n", encoding="utf-8")
+        sub_patch_bytes = subprocess.check_output(
+            ["git", "-C", str(sub_dir), "diff", "HEAD"], text=True
+        ).encode("utf-8")
+        (sub_dir / "sub.c").write_text("int x = 1;\n", encoding="utf-8")
+        (pdir / "sub.patch").write_bytes(sub_patch_bytes)
+
+        manifest = {
+            "schema_version": 1,
+            "build_id": "b50-test",
+            "patches": [
+                {
+                    "id": "root",
+                    "patch": "root.patch",
+                    "upstream_url": "https://example.invalid/root.git",
+                    "base_commit": root_base,
+                    "target_relpath": ".",
+                    "bytes": len(root_patch_bytes),
+                    "sha256": hashlib.sha256(root_patch_bytes).hexdigest(),
+                },
+                {
+                    "id": "sub",
+                    "patch": "sub.patch",
+                    "upstream_url": "https://example.invalid/sub.git",
+                    "base_commit": sub_base,
+                    "target_relpath": "work/sub",
+                    "bytes": len(sub_patch_bytes),
+                    "sha256": hashlib.sha256(sub_patch_bytes).hexdigest(),
+                },
+            ],
+        }
+        mpath = pdir / "manifest.json"
+        mpath.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        return ws, mpath, pdir
+
+    def _run_main_json(self, argv: list[str]):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = apply_b50.main(argv)
+        return rc, json.loads(buf.getvalue())
+
+    def test_verify_only_real_build50_manifest(self):
+        rc, res = self._run_main_json(["--verify-only", "--json"])
+        self.assertEqual(rc, apply_b50.EXIT_OK, res)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["build_id"], "b50-e062734a")
+        self.assertEqual(len(res["patches"]), 6)
+        for rec in res["patches"]:
+            self.assertTrue(rec["verified"], rec)
+            self.assertEqual(rec["actual_sha256"], rec["expected_sha256"])
+
+    def test_dry_run_and_apply_on_temp_git_repos(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws, mpath, _ = self._make_temp_patchset(Path(td))
+
+            rc, res = self._run_main_json(
+                ["--manifest", str(mpath), "--workspace", str(ws), "--dry-run", "--json"]
+            )
+            self.assertEqual(rc, apply_b50.EXIT_OK, res)
+            self.assertTrue(res["ok"])
+            self.assertEqual((ws / "hello.txt").read_text(encoding="utf-8"), "line1\nline2\n")
+            self.assertFalse((ws / "added.txt").exists())
+
+            rc2, res2 = self._run_main_json(
+                ["--manifest", str(mpath), "--workspace", str(ws), "--apply", "--json"]
+            )
+            self.assertEqual(rc2, apply_b50.EXIT_OK, res2)
+            self.assertTrue(res2["ok"])
+            self.assertTrue(all(p["applied"] for p in res2["patches"]))
+            self.assertEqual((ws / "hello.txt").read_text(encoding="utf-8"), "line1\nline2-patched\n")
+            self.assertEqual((ws / "added.txt").read_text(encoding="utf-8"), "brand new file\n")
+            self.assertEqual((ws / "work/sub/sub.c").read_text(encoding="utf-8"), "int x = 50;\n")
+
+    def test_rejects_commit_mismatch_atomically(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws, mpath, _ = self._make_temp_patchset(Path(td))
+            doc = json.loads(mpath.read_text(encoding="utf-8"))
+            doc["patches"][1]["base_commit"] = "0" * 40
+            mpath.write_text(json.dumps(doc), encoding="utf-8")
+
+            rc, res = self._run_main_json(
+                ["--manifest", str(mpath), "--workspace", str(ws), "--apply", "--json"]
+            )
+            self.assertEqual(rc, apply_b50.EXIT_SAFETY, res)
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("Base commit mismatch" in e for e in res["errors"]))
+            # Repo 0 must remain completely untouched because check-all-first failed on repo 1!
+            self.assertEqual((ws / "hello.txt").read_text(encoding="utf-8"), "line1\nline2\n")
+            self.assertFalse((ws / "added.txt").exists())
+
+    def test_rejects_tampered_sha256(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, mpath, pdir = self._make_temp_patchset(Path(td))
+            (pdir / "sub.patch").write_text("# tampered\n", encoding="utf-8")
+
+            rc, res = self._run_main_json(["--manifest", str(mpath), "--verify-only", "--json"])
+            self.assertEqual(rc, apply_b50.EXIT_SAFETY, res)
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("SHA-256 mismatch" in e for e in res["errors"]))
+
+    def test_rejects_binary_patch_hunk(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, mpath, pdir = self._make_temp_patchset(Path(td))
+            bad = b"diff --git a/x b/x\nGIT binary patch\nliteral 0\n"
+            (pdir / "sub.patch").write_bytes(bad)
+            doc = json.loads(mpath.read_text(encoding="utf-8"))
+            doc["patches"][1]["bytes"] = len(bad)
+            doc["patches"][1]["sha256"] = hashlib.sha256(bad).hexdigest()
+            mpath.write_text(json.dumps(doc), encoding="utf-8")
+
+            rc, res = self._run_main_json(["--manifest", str(mpath), "--verify-only", "--json"])
+            self.assertEqual(rc, apply_b50.EXIT_SAFETY, res)
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("Binary diff hunk" in e for e in res["errors"]))
+
+    def test_atomic_check_prevents_partial_apply_on_conflict(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws, mpath, _ = self._make_temp_patchset(Path(td))
+            # Introduce conflicting edit in repo #2 (`work/sub/sub.c`)
+            (ws / "work/sub/sub.c").write_text("int x = 999;\n", encoding="utf-8")
+
+            rc, res = self._run_main_json(
+                ["--manifest", str(mpath), "--workspace", str(ws), "--apply", "--json"]
+            )
+            self.assertEqual(rc, apply_b50.EXIT_SAFETY, res)
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("git apply --check failed" in e for e in res["errors"]))
+            # Repo #1 must STILL be completely untouched!
+            self.assertEqual((ws / "hello.txt").read_text(encoding="utf-8"), "line1\nline2\n")
+            self.assertFalse((ws / "added.txt").exists())
+
+    def test_clone_refuses_existing_git_workspace(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws, mpath, _ = self._make_temp_patchset(Path(td))
+            rc, res = self._run_main_json(
+                ["--manifest", str(mpath), "--workspace", str(ws), "--clone", "--dry-run", "--json"]
+            )
+            self.assertEqual(rc, apply_b50.EXIT_SAFETY, res)
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("already contains a git repository" in e for e in res["errors"]))
+
+
 class TestSkillPackageHygiene(unittest.TestCase):
     def test_all_scripts_executable_and_no_forbidden_leaks(self):
         expected_scripts = [
@@ -1741,6 +1935,7 @@ class TestSkillPackageHygiene(unittest.TestCase):
             "extract_ipsw_ipados27.py",
             "extract_esp_kit.py",
             "grow_data_seed.py",
+            "apply_build50_patches.py",
         ]
         for name in expected_scripts:
             sp = SCRIPTS_DIR / name

@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""Verify, dry-run, clone, and atomically apply the Build #50 pure-text patchset.
+
+Strictly host-side and Python 3.9+ stdlib-only: never touches any connected device,
+never downloads Apple IPSWs or OPPO/Qualcomm firmware blobs, and verifies all 6 patch
+SHA-256 digests + zero-binary hygiene + pinned upstream base commits + `git apply --check`
+before modifying a single file on disk.
+
+Modes:
+  --verify-only         Validate manifest.json, all 6 patch SHA-256s, UTF-8 & zero binary hunks.
+  --workspace DIR --dry-run
+                        Run --verify-only, verify all 6 pinned git base commits, and run
+                        `git apply --check` on every target repo without modifying files.
+  --workspace DIR --apply
+                        Run the full --dry-run safety gate atomically first, then apply all 6
+                        patches cleanly via `git apply`.
+  --workspace DIR --clone --apply (or --dry-run)
+                        Clone pinned upstream OPPO-Pad-Mini-macOS-Release + UniXNU + submodules
+                        into DIR at the exact manifest base commits before checking/applying.
+
+Exit codes:
+  0: Success.
+  1: Runtime / git subprocess failure.
+  2: Invalid CLI arguments or missing manifest/patch files.
+  3: Safety/integrity gate refusal (SHA-256 mismatch, binary patch, wrong base commit,
+     or `git apply --check` failure).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+EXIT_OK = 0
+EXIT_RUNTIME = 1
+EXIT_USAGE = 2
+EXIT_SAFETY = 3
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_MANIFEST = SCRIPT_DIR.parents[2] / "patches" / "build50" / "manifest.json"
+
+BINARY_PATCH_RE = re.compile(
+    r"^(?:GIT binary patch|Binary files .* differ)$", re.MULTILINE
+)
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def run_git(
+    args: List[str],
+    cwd: Optional[Path] = None,
+    timeout: int = 600,
+) -> subprocess.CompletedProcess:
+    cmd = ["git"]
+    if cwd is not None:
+        cmd += ["-C", str(cwd)]
+    cmd += args
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def load_manifest(manifest_path: Path) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    errors: List[str] = []
+    if not manifest_path.is_file():
+        return None, [f"Manifest not found: {manifest_path}"]
+    try:
+        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return None, [f"Invalid JSON in manifest {manifest_path}: {exc}"]
+    if not isinstance(doc, dict):
+        return None, ["Manifest root must be a JSON object"]
+    if doc.get("schema_version") != 1:
+        errors.append(f"Unsupported manifest schema_version: {doc.get('schema_version')!r}")
+    patches = doc.get("patches")
+    if not isinstance(patches, list) or not patches:
+        errors.append("Manifest 'patches' must be a non-empty list")
+        return None, errors
+    required_keys = (
+        "id",
+        "patch",
+        "upstream_url",
+        "base_commit",
+        "target_relpath",
+        "bytes",
+        "sha256",
+    )
+    for idx, entry in enumerate(patches):
+        if not isinstance(entry, dict):
+            errors.append(f"Manifest patches[{idx}] must be an object")
+            continue
+        for key in required_keys:
+            if key not in entry:
+                errors.append(f"Manifest patches[{idx}] missing key {key!r}")
+        sha = str(entry.get("sha256", "")).lower()
+        if not SHA256_RE.match(sha):
+            errors.append(f"Manifest patches[{idx}] invalid sha256: {sha!r}")
+        commit = str(entry.get("base_commit", "")).lower()
+        if not COMMIT_RE.match(commit):
+            errors.append(f"Manifest patches[{idx}] invalid 40-char base_commit: {commit!r}")
+    if errors:
+        return None, errors
+    return doc, []
+
+
+def verify_patches(
+    manifest_path: Path, doc: Dict[str, Any]
+) -> Tuple[bool, List[Dict[str, Any]], List[str]]:
+    patch_dir = manifest_path.parent
+    results: List[Dict[str, Any]] = []
+    errors: List[str] = []
+
+    for entry in doc["patches"]:
+        pid = str(entry["id"])
+        pname = str(entry["patch"])
+        pfile = patch_dir / pname
+        expected_sha = str(entry["sha256"]).lower()
+        expected_bytes = int(entry["bytes"])
+        rec: Dict[str, Any] = {
+            "id": pid,
+            "patch": pname,
+            "target_relpath": str(entry["target_relpath"]),
+            "base_commit": str(entry["base_commit"]).lower(),
+            "upstream_url": str(entry["upstream_url"]),
+            "expected_bytes": expected_bytes,
+            "expected_sha256": expected_sha,
+            "verified": False,
+        }
+        if not pfile.is_file():
+            errors.append(f"[{pid}] Patch file missing: {pfile}")
+            results.append(rec)
+            continue
+        raw = pfile.read_bytes()
+        actual_bytes = len(raw)
+        actual_sha = sha256_bytes(raw)
+        rec["actual_bytes"] = actual_bytes
+        rec["actual_sha256"] = actual_sha
+
+        ok = True
+        if actual_bytes != expected_bytes:
+            errors.append(
+                f"[{pid}] Size mismatch for {pname}: got {actual_bytes} B, expected {expected_bytes} B"
+            )
+            ok = False
+        if actual_sha != expected_sha:
+            errors.append(
+                f"[{pid}] SHA-256 mismatch for {pname}: got {actual_sha}, expected {expected_sha}"
+            )
+            ok = False
+        if b"\x00" in raw:
+            errors.append(f"[{pid}] Binary NUL byte detected in {pname}")
+            ok = False
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            errors.append(f"[{pid}] Non-UTF-8 content in {pname}: {exc}")
+            text = ""
+            ok = False
+        if text and BINARY_PATCH_RE.search(text):
+            errors.append(f"[{pid}] Binary diff hunk detected in {pname}")
+            ok = False
+
+        rec["verified"] = ok
+        results.append(rec)
+
+    return len(errors) == 0, results, errors
+
+
+def resolve_target_dir(workspace: Path, target_relpath: str) -> Path:
+    rel = target_relpath.strip()
+    if rel in ("", "."):
+        return workspace
+    return workspace / rel
+
+
+def clone_pinned_workspace(
+    workspace: Path, doc: Dict[str, Any]
+) -> Tuple[bool, List[str], List[str]]:
+    """Clone pinned upstream OPPO-Pad-Mini-macOS-Release + UniXNU + submodules into workspace."""
+    steps: List[str] = []
+    errors: List[str] = []
+    by_rel = {str(p["target_relpath"]): p for p in doc["patches"]}
+    root_entry = by_rel.get(".")
+    unixnu_entry = by_rel.get("work/UniXNU")
+    if root_entry is None:
+        return False, steps, ["Manifest missing root repo entry (target_relpath='.')"]
+
+    if (workspace / ".git").exists():
+        return False, steps, [
+            f"Workspace already contains a git repository ({workspace}); omit --clone to check/apply against an existing workspace."
+        ]
+    if workspace.exists() and any(workspace.iterdir()):
+        return False, steps, [
+            f"Workspace directory is not empty ({workspace}); pass a new or empty path with --clone."
+        ]
+
+    workspace.parent.mkdir(parents=True, exist_ok=True)
+    res = run_git(["clone", str(root_entry["upstream_url"]), str(workspace)])
+    if res.returncode != 0:
+        return False, steps, [f"git clone root failed: {(res.stderr or res.stdout).strip()}"]
+    steps.append(f"Cloned {root_entry['upstream_url']} -> {workspace}")
+
+    res = run_git(["checkout", "--detach", str(root_entry["base_commit"])], cwd=workspace)
+    if res.returncode != 0:
+        return False, steps, [f"git checkout root base_commit failed: {(res.stderr or res.stdout).strip()}"]
+    steps.append(f"Checked out root @ {str(root_entry['base_commit'])[:12]}")
+
+    if unixnu_entry is not None:
+        unixnu_dir = workspace / "work" / "UniXNU"
+        unixnu_dir.parent.mkdir(parents=True, exist_ok=True)
+        res = run_git(["clone", str(unixnu_entry["upstream_url"]), str(unixnu_dir)])
+        if res.returncode != 0:
+            return False, steps, [f"git clone UniXNU failed: {(res.stderr or res.stdout).strip()}"]
+        steps.append(f"Cloned {unixnu_entry['upstream_url']} -> {unixnu_dir}")
+
+        res = run_git(["checkout", "--detach", str(unixnu_entry["base_commit"])], cwd=unixnu_dir)
+        if res.returncode != 0:
+            return False, steps, [f"git checkout UniXNU base_commit failed: {(res.stderr or res.stdout).strip()}"]
+        steps.append(f"Checked out UniXNU @ {str(unixnu_entry['base_commit'])[:12]}")
+
+        res = run_git(["submodule", "update", "--init", "--recursive"], cwd=unixnu_dir, timeout=1200)
+        if res.returncode != 0:
+            return False, steps, [f"git submodule update failed: {(res.stderr or res.stdout).strip()}"]
+        steps.append("Initialized pinned UniXNU submodules")
+
+    # Verify every remaining patch target exists at its pinned commit; fetch+checkout if needed.
+    for entry in doc["patches"]:
+        rel = str(entry["target_relpath"])
+        if rel in (".", "work/UniXNU"):
+            continue
+        tdir = resolve_target_dir(workspace, rel)
+        expected = str(entry["base_commit"]).lower()
+        if not tdir.is_dir():
+            tdir.parent.mkdir(parents=True, exist_ok=True)
+            res = run_git(["clone", str(entry["upstream_url"]), str(tdir)])
+            if res.returncode != 0:
+                errors.append(f"[{entry['id']}] git clone failed: {(res.stderr or res.stdout).strip()}")
+                continue
+        head_res = run_git(["rev-parse", "HEAD"], cwd=tdir)
+        cur = head_res.stdout.strip().lower() if head_res.returncode == 0 else ""
+        if cur != expected:
+            chk = run_git(["checkout", "--detach", expected], cwd=tdir)
+            if chk.returncode != 0:
+                errors.append(
+                    f"[{entry['id']}] Could not check out {expected} in {tdir}: {(chk.stderr or chk.stdout).strip()}"
+                )
+                continue
+            steps.append(f"Checked out {rel} @ {expected[:12]}")
+
+    return len(errors) == 0, steps, errors
+
+
+def check_workspace_and_patches(
+    manifest_path: Path,
+    doc: Dict[str, Any],
+    workspace: Path,
+    results: List[Dict[str, Any]],
+) -> Tuple[bool, List[str]]:
+    """Verify every target repo's exact base_commit and run `git apply --check`."""
+    patch_dir = manifest_path.parent
+    errors: List[str] = []
+
+    for entry, rec in zip(doc["patches"], results):
+        pid = str(entry["id"])
+        pfile = patch_dir / str(entry["patch"])
+        tdir = resolve_target_dir(workspace, str(entry["target_relpath"]))
+        expected_commit = str(entry["base_commit"]).lower()
+        rec["target_dir"] = str(tdir)
+        rec["head_commit"] = None
+        rec["commit_match"] = False
+        rec["apply_check_ok"] = False
+
+        if not tdir.is_dir():
+            errors.append(f"[{pid}] Target directory missing: {tdir}")
+            continue
+
+        head_res = run_git(["rev-parse", "HEAD"], cwd=tdir)
+        if head_res.returncode != 0:
+            errors.append(
+                f"[{pid}] Not a git repository at {tdir}: {(head_res.stderr or head_res.stdout).strip()}"
+            )
+            continue
+        actual_commit = head_res.stdout.strip().lower()
+        rec["head_commit"] = actual_commit
+        if actual_commit != expected_commit:
+            errors.append(
+                f"[{pid}] Base commit mismatch in {tdir}: got {actual_commit}, expected {expected_commit}"
+            )
+            continue
+        rec["commit_match"] = True
+
+        chk_res = run_git(["apply", "--check", str(pfile)], cwd=tdir)
+        if chk_res.returncode != 0:
+            detail = (chk_res.stderr or chk_res.stdout).strip()
+            errors.append(f"[{pid}] git apply --check failed in {tdir}: {detail}")
+            continue
+        rec["apply_check_ok"] = True
+
+    return len(errors) == 0, errors
+
+
+def apply_all_patches(
+    manifest_path: Path,
+    doc: Dict[str, Any],
+    workspace: Path,
+    results: List[Dict[str, Any]],
+) -> Tuple[bool, List[str]]:
+    patch_dir = manifest_path.parent
+    errors: List[str] = []
+    for entry, rec in zip(doc["patches"], results):
+        pid = str(entry["id"])
+        pfile = patch_dir / str(entry["patch"])
+        tdir = resolve_target_dir(workspace, str(entry["target_relpath"]))
+        rec["applied"] = False
+        app_res = run_git(["apply", str(pfile)], cwd=tdir)
+        if app_res.returncode != 0:
+            detail = (app_res.stderr or app_res.stdout).strip()
+            errors.append(f"[{pid}] git apply failed in {tdir}: {detail}")
+            return False, errors
+        rec["applied"] = True
+    return True, []
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Verify, dry-run, clone, and atomically apply the Build #50 pure-text patchset."
+    )
+    ap.add_argument(
+        "--manifest",
+        type=Path,
+        default=DEFAULT_MANIFEST,
+        help=f"Path to Build #50 manifest.json (default: {DEFAULT_MANIFEST})",
+    )
+    ap.add_argument(
+        "--workspace",
+        type=Path,
+        default=None,
+        help="Target OPPO-Pad-Mini-macOS-Release workspace directory",
+    )
+    ap.add_argument(
+        "--clone",
+        action="store_true",
+        help="Clone pinned upstream repos + UniXNU submodules into --workspace before checking/applying",
+    )
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Verify manifest schema, all 6 patch SHA-256s, UTF-8, and zero binary hunks",
+    )
+    mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Verify patches, pinned base commits, and run `git apply --check` without modifying files",
+    )
+    mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Atomically verify all 6 patches & base commits first, then apply all 6 via `git apply`",
+    )
+    ap.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output",
+    )
+    return ap
+
+
+def emit(payload: Dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        return
+    status = "OK" if payload.get("ok") else "FAIL"
+    print(f"[{status}] mode={payload.get('mode')} build_id={payload.get('build_id')}")
+    for rec in payload.get("patches", []):
+        flags = [f"verified={rec.get('verified')}"]
+        if "commit_match" in rec:
+            flags.append(f"commit_match={rec.get('commit_match')}")
+        if "apply_check_ok" in rec:
+            flags.append(f"check={rec.get('apply_check_ok')}")
+        if "applied" in rec:
+            flags.append(f"applied={rec.get('applied')}")
+        print(f"  - {rec['id']:16s} ({rec['patch']}): {' '.join(flags)}")
+    for err in payload.get("errors", []):
+        print(f"  ERROR: {err}", file=sys.stderr)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+
+    mode_name = "verify-only" if args.verify_only else ("dry-run" if args.dry_run else "apply")
+    if not args.verify_only and args.workspace is None:
+        ap.error(f"--workspace is required with --{mode_name}")
+    if args.clone and args.verify_only:
+        ap.error("--clone cannot be combined with --verify-only")
+
+    manifest_path = args.manifest.resolve()
+    payload: Dict[str, Any] = {
+        "ok": False,
+        "mode": mode_name,
+        "clone": bool(args.clone),
+        "build_id": None,
+        "manifest": str(manifest_path),
+        "workspace": str(args.workspace.resolve()) if args.workspace is not None else None,
+        "clone_steps": [],
+        "patches": [],
+        "errors": [],
+    }
+
+    doc, load_errs = load_manifest(manifest_path)
+    if doc is None:
+        payload["errors"] = load_errs
+        emit(payload, args.json)
+        return EXIT_USAGE if any("not found" in e for e in load_errs) else EXIT_SAFETY
+
+    payload["build_id"] = doc.get("build_id")
+
+    v_ok, results, v_errs = verify_patches(manifest_path, doc)
+    payload["patches"] = results
+    if not v_ok:
+        payload["errors"] = v_errs
+        emit(payload, args.json)
+        return EXIT_SAFETY
+
+    if args.verify_only:
+        payload["ok"] = True
+        emit(payload, args.json)
+        return EXIT_OK
+
+    workspace = args.workspace.resolve()
+    if args.clone:
+        c_ok, c_steps, c_errs = clone_pinned_workspace(workspace, doc)
+        payload["clone_steps"] = c_steps
+        if not c_ok:
+            payload["errors"] = c_errs
+            emit(payload, args.json)
+            return EXIT_SAFETY if any("already contains" in e or "not empty" in e for e in c_errs) else EXIT_RUNTIME
+
+    chk_ok, chk_errs = check_workspace_and_patches(manifest_path, doc, workspace, results)
+    if not chk_ok:
+        payload["errors"] = chk_errs
+        emit(payload, args.json)
+        return EXIT_SAFETY
+
+    if args.dry_run:
+        payload["ok"] = True
+        emit(payload, args.json)
+        return EXIT_OK
+
+    app_ok, app_errs = apply_all_patches(manifest_path, doc, workspace, results)
+    if not app_ok:
+        payload["errors"] = app_errs
+        emit(payload, args.json)
+        return EXIT_RUNTIME
+
+    payload["ok"] = True
+    emit(payload, args.json)
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

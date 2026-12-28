@@ -1,13 +1,15 @@
 ---
 name: opd2515-ipados27-flasher
 description: >-
-  Guides local zero-binary asset extraction (own-device Android firmware, user-supplied
+  Guides reproducing the Build #50 pure-source patchset locally (apply_build50_patches.py),
+  local zero-binary asset extraction (own-device Android firmware, user-supplied
   iPadOS 27 IPSW / SHNGROOT v2, DBRDISK1 Data seeds, Boot v0 ESP kits), safe lossless
   Android and iPadOS 27 untethered dual-boot installation, 5-second atomic p17 kernel
   upgrades, 1-minute factory rollback, and boot troubleshooting on OPPO Pad Mini
-  (OPD2515 / OP6548L1). Use when the user asks to extract firmware or IPSW assets,
-  preflight, back up, create p17 unixnu_esp, flash or upgrade iPadOS 27 kernels, roll
-  back dual-boot, or diagnose GBL/SuperFb/UniXNU boot issues on OPD2515.
+  (OPD2515 / OP6548L1). Use when the user asks to apply Build #50 patches or build
+  from source, extract firmware or IPSW assets, preflight, back up, create p17
+  unixnu_esp, flash or upgrade iPadOS 27 kernels, roll back dual-boot, or diagnose
+  GBL/SuperFb/UniXNU boot issues on OPD2515.
 ---
 
 # OPPO Pad Mini (OPD2515) iPadOS 27 Dual-Boot Flasher
@@ -28,7 +30,27 @@ All scripts accept `--dry-run`, `--json`, and (for ADB scripts) `--serial <adb-s
 
 ---
 
-## Workflow 0: Local Asset Extraction & Kit Staging (0→1)
+## Workflow 0 (Optional — Build #50 From Source)
+
+Reproduce **Build #50 (`b50-e062734a`)** locally on an Apple Silicon Mac from the 6 pure-text upstream patches under `patches/build50/` (`0` Apple/OPPO binaries in repo; see [references/BUILD_FROM_SOURCE.md](./references/BUILD_FROM_SOURCE.md) for the full 6-step local build, 4K signing, and `gpuprobe=215` / `usbcon` checklist):
+
+1. **Verify patch integrity & zero-binary hygiene offline** ([apply_build50_patches.py](./scripts/apply_build50_patches.py)):
+   ```bash
+   python3 ./scripts/apply_build50_patches.py --verify-only --json
+   ```
+2. **Dry-run check against an existing pinned checkout** (checks all 6 base commits + `git apply --check` without modifying files):
+   ```bash
+   python3 ./scripts/apply_build50_patches.py --workspace <dir> --dry-run --json
+   ```
+3. **Clone pinned upstreams + UniXNU submodules and atomically apply all 6 patches** into a new/empty `<dir>`:
+   ```bash
+   python3 ./scripts/apply_build50_patches.py --workspace <dir> --clone --apply --json
+   ```
+   Then follow [references/BUILD_FROM_SOURCE.md](./references/BUILD_FROM_SOURCE.md) to extract own-device firmware, build `Turnip` / `NativeAdrenoMetal.bundle` / `kernel.macho` / `opd2515-ipados27.img`, and unpack `local-ipados27-kit` or `esp-update` in Workflow 1 below.
+
+---
+
+## Workflow 1: Local Asset Extraction & Kit Staging (0→1)
 
 Zero Apple, OPPO, or Qualcomm binaries are stored in this skill. Use these four host/read-only-ADB scripts to extract assets from **your own device** and **your own official Apple IPSW** (full details in [references/asset-extraction.md](./references/asset-extraction.md)):
 
@@ -57,7 +79,7 @@ Zero Apple, OPPO, or Qualcomm binaries are stored in this skill. Use these four 
 
 ---
 
-## Workflow 1: First-Time Lossless Dual-Boot Install
+## Workflow 2: First-Time Lossless Dual-Boot Install
 
 Use when `p16 unixnu` already contains `SHNGROOT v2` (and sufficient free tail space) and you want to create `p17 unixnu_esp` (512 MiB FAT32, 4096 B sectors) plus the SuperFb `iPadOS 27` menu entry.
 
@@ -94,7 +116,7 @@ Use when `p16 unixnu` already contains `SHNGROOT v2` (and sufficient free tail s
 
 ---
 
-## Workflow 2: 5-Second Atomic `p17` Kernel Upgrade
+## Workflow 3: 5-Second Atomic `p17` Kernel Upgrade
 
 Use when `p17 unixnu_esp` is already installed and you have a local 5-file upgrade directory (`kernel-stable.macho`, `.adt`, `.gpuaddon`, `.trustcache`, `unixnu.toml`, plus `SHA256SUMS.txt`).
 
@@ -115,7 +137,7 @@ Use when `p17 unixnu_esp` is already installed and you have a local 5-file upgra
 
 ---
 
-## Workflow 3: 1-Minute Factory Rollback
+## Workflow 4: 1-Minute Factory Rollback
 
 Use to completely undo `p17` and remove `iPadOS 27` from SuperFb without touching `sde88`, Android `userdata`, or `SHNGDATA`.
 
@@ -131,10 +153,11 @@ Use to completely undo `p17` and remove `iPadOS 27` from SuperFb without touchin
 
 ---
 
-## Workflow 4: Troubleshooting & Deep References
+## Workflow 5: Troubleshooting & Deep References
 
 Load only the reference file needed for the current question:
 
+- **Build #50 (`b50-e062734a`) pure-source build, 6 pinned patches, 4K signing & boot-arg/usbcon guide**: [references/BUILD_FROM_SOURCE.md](./references/BUILD_FROM_SOURCE.md)
 - **0→1 local asset extraction & zero-binary compliance guide**: [references/asset-extraction.md](./references/asset-extraction.md)
 - **Hard safety boundaries & copyright rules**: [references/safety-redlines.md](./references/safety-redlines.md)
 - **LUN0/LUN4 layout, 256G vs 512G math, 4K alignment, `DRID v2` binary spec**: [references/dualboot-architecture.md](./references/dualboot-architecture.md)
