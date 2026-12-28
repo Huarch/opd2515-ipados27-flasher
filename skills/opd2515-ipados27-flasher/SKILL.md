@@ -91,6 +91,7 @@ Use when `p16 unixnu` already contains `SHNGROOT v2` (and sufficient free tail s
        --skip-partition --format-p17
      ```
 4. **Boot validation**: Reboot, hold **Vol-Up** on power-on until `Entering Boot Menu`, wait 3 s, choose `iPadOS 27` → `OPPO Pad Mini (OPD2515) - iPadOS 27.0.1 (Stable)`.
+   - **First boot on a brand-new blank `p16`**: `NativeRamBlock` keeps an uninitialized `SHNGDATA` region in `Kept` mode unless `data-reset=1` is passed once (otherwise `disk2` returns `device is not ready` / `errno 16` and display stays black with `flips=0`). Add a temporary one-shot `[[entry]]` with `data-reset=1` appended to `args` (keeping `args < 1020 B`), boot it once to initialize `SHNGDATA`, then remove that entry so later boots keep all persisted data.
 
 ---
 
