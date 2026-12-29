@@ -2,19 +2,21 @@
 """5-second atomic p17 unixnu_esp kernel upgrader for OPPO Pad Mini (OPD2515) iPadOS 27.
 
 Safety & integrity pipeline:
-  1. Validates local 5-file upgrade directory + SHA256SUMS.txt (5/5 exact match):
+  1. Validates local 5-file (or 6-file with optional `.vroot`) upgrade directory + SHA256SUMS.txt:
        - kernel-<slot>.macho
        - kernel-<slot>.macho.adt
        - kernel-<slot>.macho.gpuaddon
        - kernel-<slot>.macho.trustcache
+       - kernel-<slot>.macho.vroot (optional; automatically verified & rotated when present,
+         required when upgrading across self-built kernels with a new RSA-3072 root anchor)
        - unixnu.toml
   2. Rejects unixnu.toml containing `fb-10bit=1` (unless --allow-10bit),
      macOS Boot Guard keys (`fallback`, `max_failures`, `boot_guard_platform`),
      or kernel boot-args >= 1020 bytes.
-  3. Optional `--rotate-to-next`: copies current on-device `kernel-stable.*`
-     to `kernel-next.*` atomically BEFORE overwriting `stable`.
+  3. Optional `--rotate-to-next`: copies current on-device `kernel-stable.*` (including `.vroot`
+     when present) to `kernel-next.*` atomically BEFORE overwriting `stable`.
   4. Atomic `.tmp -> sync -> mv -> umount -> echo 3 > /proc/sys/vm/drop_caches
-     -> mount -o ro -> cold-read SHA-256` verification of all 5 files.
+     -> mount -o ro -> cold-read SHA-256` verification of all staged files (5/5 or 6/6).
   5. Records `IDENTITY.BIN` SHA-256 before upgrade and verifies it is byte-for-byte
      untouched on cold readback!
 
@@ -57,6 +59,7 @@ FORBIDDEN_BOOT_GUARD_KEYS = ("fallback", "max_failures", "boot_guard_platform")
 MAX_BOOT_ARGS_BYTES = 1019
 
 PAYLOAD_SUFFIXES = ("", ".adt", ".gpuaddon", ".trustcache")
+OPTIONAL_PAYLOAD_SUFFIXES = (".vroot",)
 REMOTE_STAGE_DIR = "/data/local/tmp/opd2515-upgrade"
 REMOTE_MNT_DIR = "/data/local/tmp/opd2515-esp-mnt"
 
@@ -173,7 +176,7 @@ def validate_upgrade_dir(
     slot: str = "stable",
     allow_10bit: bool = False,
 ) -> tuple[int, str, dict[str, dict[str, Any]]]:
-    """Validate the local 5-file upgrade dir + SHA256SUMS.txt + unixnu.toml."""
+    """Validate the local 5-file (or 6-file with optional .vroot) upgrade dir + SHA256SUMS.txt + unixnu.toml."""
     if not upgrade_dir.is_dir():
         return EXIT_USAGE, f"Upgrade directory does not exist: {upgrade_dir}", {}
 
@@ -184,7 +187,7 @@ def validate_upgrade_dir(
     manifest = parse_sha256sums(sums_path.read_text(encoding="utf-8", errors="replace"))
     files_meta: dict[str, dict[str, Any]] = {}
 
-    # Resolve 4 kernel files + unixnu.toml
+    # Resolve 4 required kernel files + optional .vroot + unixnu.toml
     for suf in PAYLOAD_SUFFIXES:
         target_name = f"kernel-{slot}.macho{suf}"
         src_name = target_name
@@ -210,6 +213,34 @@ def validate_upgrade_dir(
             "bytes": src_path.stat().st_size,
         }
 
+    for suf in OPTIONAL_PAYLOAD_SUFFIXES:
+        target_name = f"kernel-{slot}.macho{suf}"
+        stable_name = f"kernel-stable.macho{suf}"
+        src_name = target_name
+        if not (upgrade_dir / src_name).is_file() and slot == "next" and (upgrade_dir / stable_name).is_file():
+            src_name = stable_name
+        src_path = upgrade_dir / src_name
+        if src_path.is_file():
+            if src_name not in manifest:
+                return EXIT_SAFETY, f"REFUSED: Optional upgrade file {src_name} present but not listed in {sums_path}.", {}
+            actual_sha = sha256_file(src_path)
+            if actual_sha != manifest[src_name]:
+                return (
+                    EXIT_INTEGRITY,
+                    f"Local SHA-256 mismatch for {src_name}: got {actual_sha}, expected {manifest[src_name]}",
+                    {},
+                )
+            files_meta[target_name] = {
+                "src_path": src_path,
+                "src_name": src_name,
+                "esp_rel": f"EFI/UniXNU/Payloads/{target_name}",
+                "sha256": actual_sha,
+                "bytes": src_path.stat().st_size,
+            }
+        elif target_name in manifest or (slot == "next" and stable_name in manifest):
+            listed = target_name if target_name in manifest else stable_name
+            return EXIT_USAGE, f"Missing upgrade file listed in {sums_path}: {upgrade_dir / listed}", {}
+
     toml_path = upgrade_dir / "unixnu.toml"
     if not toml_path.is_file():
         return EXIT_USAGE, f"Missing required upgrade file: {toml_path}", {}
@@ -233,7 +264,8 @@ def validate_upgrade_dir(
         "sha256": toml_sha,
         "bytes": toml_path.stat().st_size,
     }
-    return EXIT_OK, "Local 5-file upgrade bundle & SHA256SUMS.txt verified 5/5.", files_meta
+    n_files = len(files_meta)
+    return EXIT_OK, f"Local {n_files}-file upgrade bundle & SHA256SUMS.txt verified {n_files}/{n_files}.", files_meta
 
 
 def build_adb_cmd(args: list[str], serial: str | None = None) -> list[str]:
@@ -293,21 +325,22 @@ def run_upgrade(
             "expected_sha256": meta["sha256"],
         }
 
+    n_files = len(files_meta)
     if dry_run:
         report["ok"] = True
         steps = [
             "Verify device == OPD2515 / OP6548L1, unlocked BL, root uid=0, and p17 GPT type == 0700 (not EF00).",
-            "Push verified 5 files to /data/local/tmp/opd2515-upgrade/ and confirm staged SHA-256.",
+            f"Push verified {n_files} files to /data/local/tmp/opd2515-upgrade/ and confirm staged SHA-256.",
             "Mount /dev/block/by-name/unixnu_esp (-o rw) and snapshot pre-upgrade EFI/UniXNU/IDENTITY.BIN SHA-256.",
         ]
         if rotate_to_next:
             steps.append(
-                "Rotate current on-device kernel-stable.{macho,.adt,.gpuaddon,.trustcache} -> kernel-next.* (.tmp -> sync -> mv)."
+                "Rotate current on-device kernel-stable.{macho,.adt,.gpuaddon,.trustcache,.vroot} -> kernel-next.* (.tmp -> sync -> mv)."
             )
         steps.extend([
-            "Write all 5 files atomically (.tmp -> sync -> mv) onto p17.",
+            f"Write all {n_files} files atomically (.tmp -> sync -> mv) onto p17.",
             "Run `sync`, unmount p17, drop page caches (`echo 3 > /proc/sys/vm/drop_caches`), and remount `-o ro`.",
-            "Verify cold-read SHA-256 of all 5 files (5/5 match) AND verify EFI/UniXNU/IDENTITY.BIN is untouched.",
+            f"Verify cold-read SHA-256 of all {n_files} files ({n_files}/{n_files} match) AND verify EFI/UniXNU/IDENTITY.BIN is untouched.",
         ])
         report["planned_steps"] = steps
         return EXIT_OK, report
@@ -384,7 +417,7 @@ def run_upgrade(
         ]
 
         if rotate_to_next:
-            for suf in PAYLOAD_SUFFIXES:
+            for suf in PAYLOAD_SUFFIXES + OPTIONAL_PAYLOAD_SUFFIXES:
                 src_p = f"{REMOTE_MNT_DIR}/EFI/UniXNU/Payloads/kernel-stable.macho{suf}"
                 dst_p = f"{REMOTE_MNT_DIR}/EFI/UniXNU/Payloads/kernel-next.macho{suf}"
                 ops.append(f"if [ -f {src_p} ]; then cp {src_p} {dst_p}.tmp && sync && mv -f {dst_p}.tmp {dst_p}; fi")
@@ -478,7 +511,8 @@ def format_human(report: dict[str, Any]) -> str:
         return "\n".join(lines)
     if not report.get("ok"):
         return f"ERROR: {report.get('error', 'Upgrade failed')}"
-    lines = [f"OK: Atomic p17 upgrade (slot={report['slot']}) cold-verified 5/5:"]
+    n_files = len(report["files"])
+    lines = [f"OK: Atomic p17 upgrade (slot={report['slot']}) cold-verified {n_files}/{n_files}:"]
     for k, meta in report["files"].items():
         lines.append(f"  {k:30s} cold_sha256={meta['cold_sha256']}")
     lines.append(f"  IDENTITY.BIN                   untouched (sha256={report['identity_check']['after'][:16]}...)")
@@ -489,7 +523,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="5-second atomic p17 unixnu_esp kernel upgrader with cold-read SHA-256 verification."
     )
-    p.add_argument("--upgrade-dir", required=True, type=Path, help="Local 5-file upgrade directory containing SHA256SUMS.txt.")
+    p.add_argument("--upgrade-dir", required=True, type=Path, help="Local 5-file (or 6-file with .vroot) upgrade directory containing SHA256SUMS.txt.")
     p.add_argument("--slot", choices=("stable", "next"), default="stable", help="Target slot (default: stable).")
     p.add_argument(
         "--rotate-to-next",

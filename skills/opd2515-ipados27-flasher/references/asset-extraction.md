@@ -111,11 +111,12 @@ python3 ./scripts/extract_esp_kit.py \
   --mode full-kit \
   --out ./local-ipados27-kit
 
-# B. Exact 5-file upgrade bundle for `atomic_upgrade_p17.py --upgrade-dir ./esp-update`
+# B. 5-file upgrade bundle for `atomic_upgrade_p17.py --upgrade-dir ./esp-update`
+#    (add `--include-vroot` for a 6-file bundle when upgrading across self-built kernels with a new RSA-3072 anchor)
 python3 ./scripts/extract_esp_kit.py \
   --boot-img ./out/opd2515-ipados27.img \
   --mode upgrade-5 \
   --out ./esp-update
 ```
 
-Automatically embeds the validated iPadOS 27 `unixnu.toml` from [../resources/unixnu.toml.template](../resources/unixnu.toml.template) (rejecting Boot Guard keys, `fb-10bit=1` unless `--allow-10bit`, and `args >= 1020 B`) and generates `SHA256SUMS.txt`. Pass `--preserve-boot-args` to keep the embedded kernel `args` from your locally built `boot.img` (e.g. newer Wave 4+5 builds) while keeping the dual-slot `stable`/`next` template and safety checks.
+Automatically embeds the validated iPadOS 27 `unixnu.toml` from [../resources/unixnu.toml.template](../resources/unixnu.toml.template) (rejecting Boot Guard keys, `fb-10bit=1` unless `--allow-10bit`, and `args >= 1020 B`) and generates `SHA256SUMS.txt`. Pass `--preserve-boot-args` (mutually exclusive with `--unixnu-toml`) to keep the embedded kernel `args` from your locally built `boot.img` (e.g. newer Wave 4+5 builds) while keeping the dual-slot `stable`/`next` template and safety checks, and pass `--include-vroot` with `--mode upgrade-5` whenever `kernel-stable.macho.vroot` must rotate alongside the kernel.

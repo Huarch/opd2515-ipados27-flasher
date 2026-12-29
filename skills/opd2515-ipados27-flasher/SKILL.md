@@ -119,9 +119,9 @@ Use when `p16 unixnu` already contains `SHNGROOT v2` (and sufficient free tail s
 
 ## Workflow 3: 5-Second Atomic `p17` Kernel Upgrade
 
-Use when `p17 unixnu_esp` is already installed and you have a local 5-file upgrade directory (`kernel-stable.macho`, `.adt`, `.gpuaddon`, `.trustcache`, `unixnu.toml`, plus `SHA256SUMS.txt`).
+Use when `p17 unixnu_esp` is already installed and you have a local 5-file (or 6-file with optional `.vroot` for cross-anchor self-built kernels) upgrade directory (`kernel-stable.macho`, `.adt`, `.gpuaddon`, `.trustcache`, optional `.vroot`, `unixnu.toml`, plus `SHA256SUMS.txt`).
 
-1. **Preview with `--rotate-to-next`** (copies current on-device `kernel-stable.*` into `kernel-next.*` before replacing `stable`) ([atomic_upgrade_p17.py](./scripts/atomic_upgrade_p17.py)):
+1. **Preview with `--rotate-to-next`** (copies current on-device `kernel-stable.*` including `.vroot` into `kernel-next.*` before replacing `stable`) ([atomic_upgrade_p17.py](./scripts/atomic_upgrade_p17.py)):
    ```bash
    python3 ./scripts/atomic_upgrade_p17.py \
      --upgrade-dir ./esp-update \
@@ -134,7 +134,7 @@ Use when `p17 unixnu_esp` is already installed and you have a local 5-file upgra
      --upgrade-dir ./esp-update \
      --rotate-to-next
    ```
-   Validates local `SHA256SUMS.txt` (5/5) and `unixnu.toml` safety rules, records `IDENTITY.BIN` SHA-256, writes each file via `.tmp → sync → mv`, unmounts, drops kernel page caches (`echo 3 > /proc/sys/vm/drop_caches`), remounts read-only, verifies cold-read SHA-256 of all 5 files, and confirms `IDENTITY.BIN` is unchanged.
+   Validates local `SHA256SUMS.txt` (5/5 or 6/6 with `.vroot`) and `unixnu.toml` safety rules, records `IDENTITY.BIN` SHA-256, writes each file via `.tmp → sync → mv`, unmounts, drops kernel page caches (`echo 3 > /proc/sys/vm/drop_caches`), remounts read-only, verifies cold-read SHA-256 of every staged file, and confirms `IDENTITY.BIN` is unchanged.
 
 ---
 

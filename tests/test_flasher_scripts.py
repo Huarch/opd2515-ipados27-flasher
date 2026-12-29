@@ -180,7 +180,11 @@ def create_payload_kit(base: Path, toml_text: str | None = None) -> tuple[Path, 
     return kdir, sums
 
 
-def create_upgrade_dir(base: Path, toml_text: str | None = None) -> tuple[Path, dict[str, str]]:
+def create_upgrade_dir(
+    base: Path,
+    toml_text: str | None = None,
+    include_vroot: bool = False,
+) -> tuple[Path, dict[str, str]]:
     udir = base / "upgrade"
     udir.mkdir(parents=True, exist_ok=True)
     toml_body = toml_text if toml_text is not None else TEMPLATE_TOML.read_text(encoding="utf-8")
@@ -191,6 +195,8 @@ def create_upgrade_dir(base: Path, toml_text: str | None = None) -> tuple[Path, 
         "kernel-stable.macho.trustcache": b"NEW_TC_B46" * 16,
         "unixnu.toml": toml_body.encode("utf-8"),
     }
+    if include_vroot:
+        files["kernel-stable.macho.vroot"] = b"NEW_VROOT_B50" * 16
     sums: dict[str, str] = {}
     lines: list[str] = []
     for name, data in files.items():
@@ -996,6 +1002,38 @@ class TestAtomicUpgradeP17(unittest.TestCase):
             self.assertEqual(code, upgrade_p17.EXIT_INTEGRITY)
             self.assertIn("IDENTITY.BIN", rep["error"])
 
+    def test_atomic_upgrade_with_optional_vroot_rotates_and_cold_verifies_6_of_6(self):
+        with tempfile.TemporaryDirectory() as td:
+            udir, sums = create_upgrade_dir(Path(td), include_vroot=True)
+            self.assertEqual(len(sums), 6)
+            fake, cmds = self._mock_upgrade_adb(sums)
+            with mock.patch.object(subprocess, "run", side_effect=fake):
+                code, rep = upgrade_p17.run_upgrade(upgrade_dir=udir, rotate_to_next=True)
+            self.assertEqual(code, upgrade_p17.EXIT_OK, rep)
+            self.assertTrue(rep["ok"])
+            self.assertIn("kernel-stable.macho.vroot", rep["files"])
+            self.assertTrue(rep["files"]["kernel-stable.macho.vroot"]["cold_verified"])
+            joined = "\n".join(cmds)
+            self.assertIn("kernel-next.macho.vroot.tmp", joined)
+            self.assertIn("kernel-stable.macho.vroot.tmp", joined)
+            self.assertIn("6/6", upgrade_p17.format_human(rep))
+
+    def test_optional_vroot_unlisted_or_missing_when_listed_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            # Case 1: .vroot file present on disk, but NOT in SHA256SUMS.txt -> EXIT_SAFETY
+            udir1, _ = create_upgrade_dir(Path(td) / "c1", include_vroot=False)
+            (udir1 / "kernel-stable.macho.vroot").write_bytes(b"UNLISTED_VROOT")
+            c1, r1 = upgrade_p17.run_upgrade(upgrade_dir=udir1, dry_run=True)
+            self.assertEqual(c1, upgrade_p17.EXIT_SAFETY, r1)
+            self.assertIn("not listed", r1["error"])
+
+            # Case 2: .vroot listed in SHA256SUMS.txt, but missing on disk -> EXIT_USAGE
+            udir2, _ = create_upgrade_dir(Path(td) / "c2", include_vroot=True)
+            (udir2 / "kernel-stable.macho.vroot").unlink()
+            c2, r2 = upgrade_p17.run_upgrade(upgrade_dir=udir2, dry_run=True)
+            self.assertEqual(c2, upgrade_p17.EXIT_USAGE, r2)
+            self.assertIn("Missing upgrade file listed", r2["error"])
+
 
 class TestRollbackFactory(unittest.TestCase):
     def test_refuses_corrupt_backup_sha_before_adb(self):
@@ -1596,6 +1634,39 @@ class TestExtractEspKit(unittest.TestCase):
             c_bad, r_bad = extract_esp.run_extract_esp_kit(boot_bad, base / "bad_out", preserve_boot_args=True)
             self.assertEqual(c_bad, extract_esp.EXIT_SAFETY, r_bad)
             self.assertIn("fb-10bit=1", r_bad["error"])
+
+            # Conflict guard: --preserve-boot-args + --unixnu-toml -> EXIT_USAGE
+            c_conf, r_conf = extract_esp.run_extract_esp_kit(
+                boot_p, base / "conf_out", unixnu_toml_override=TEMPLATE_TOML, preserve_boot_args=True
+            )
+            self.assertEqual(c_conf, extract_esp.EXIT_USAGE, r_conf)
+            self.assertIn("Cannot combine", r_conf["error"])
+
+            # Newline guard in preserved args -> EXIT_SAFETY
+            nl_toml = (
+                'version = 1\n\n[[entry]]\nid = "ipados27"\ntype = "xnu"\n'
+                'path = "Payloads/kernel.macho"\nargs = """cpus=8\nfb-bgra=1"""\n'
+            ).encode("utf-8")
+            boot_nl, _ = self._make_boot_img(base / "nl", extra_files={"EFI/UniXNU/unixnu.toml": nl_toml})
+            c_nl, r_nl = extract_esp.run_extract_esp_kit(boot_nl, base / "nl_out", preserve_boot_args=True)
+            self.assertIn(c_nl, (extract_esp.EXIT_SAFETY, extract_esp.EXIT_USAGE), r_nl)
+
+    def test_extract_upgrade_5_include_vroot_compatible_with_atomic_upgrade(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            boot_p, expected = self._make_boot_img(base, bytes_per_sector=4096)
+            out_dir = base / "upg6"
+            code, rep = extract_esp.run_extract_esp_kit(boot_p, out_dir, mode="upgrade-5", include_vroot=True)
+            self.assertEqual(code, extract_esp.EXIT_OK, rep)
+            self.assertEqual(len(rep["files"]), 6)
+            self.assertEqual(
+                (out_dir / "kernel-stable.macho.vroot").read_bytes(),
+                expected["EFI/UniXNU/Payloads/kernel.macho.vroot"],
+            )
+            v_code, v_msg, meta = upgrade_p17.validate_upgrade_dir(out_dir, slot="stable")
+            self.assertEqual(v_code, upgrade_p17.EXIT_OK, v_msg)
+            self.assertEqual(len(meta), 6)
+            self.assertIn("kernel-stable.macho.vroot", meta)
 
 
 class TestGrowDataSeed(unittest.TestCase):

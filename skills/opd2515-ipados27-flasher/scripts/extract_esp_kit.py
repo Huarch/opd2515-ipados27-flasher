@@ -8,7 +8,8 @@ without requiring `mtools` or macOS `hdiutil`:
     superfloppy, VFAT Long File Names, multi-cluster files & directories).
   - Stages either:
       * `--mode full-kit`  -> complete directory ready for `setup_dualboot_p17.py --payload-dir`
-      * `--mode upgrade-5` -> exact 5-file bundle ready for `atomic_upgrade_p17.py --upgrade-dir`
+      * `--mode upgrade-5` -> 5-file bundle (or 6-file with `--include-vroot` for cross-anchor
+        self-built kernel upgrades) ready for `atomic_upgrade_p17.py --upgrade-dir`
   - Generates a clean validated `unixnu.toml` (from ../resources/unixnu.toml.template by
     default, rejecting macOS Boot Guard keys, `fb-10bit=1` unless --allow-10bit, and
     kernel `args >= 1020 B`) and `SHA256SUMS.txt`.
@@ -350,16 +351,16 @@ def _extract_embedded_boot_args(fat: PureFat32Reader) -> str | None:
     if raw is None:
         return None
     text = raw.decode("utf-8", errors="replace")
-    try:
-        import tomllib  # Python 3.11+
-        parsed = tomllib.loads(text)
-        entries = parsed.get("entry")
-        if isinstance(entries, list):
-            for entry in entries:
-                if isinstance(entry, dict) and isinstance(entry.get("args"), str) and entry["args"].strip():
-                    return entry["args"].strip()
-    except Exception:
-        pass
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(text)
+            entries = parsed.get("entry")
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict) and isinstance(entry.get("args"), str) and entry["args"].strip():
+                        return entry["args"].strip()
+        except Exception:
+            pass
     for line in text.splitlines():
         m = re.match(r'^\s*args\s*=\s*"([^"]*)"\s*(?:#.*)?$', line)
         if m and m.group(1).strip():
@@ -369,6 +370,8 @@ def _extract_embedded_boot_args(fat: PureFat32Reader) -> str | None:
 
 def _replace_entry_args(toml_text: str, new_args: str) -> str:
     """Replace `args = "..."` on all [[entry]] lines while keeping the dual-slot template structure."""
+    if "\n" in new_args or "\r" in new_args:
+        raise ValueError("Preserved boot args must be a single line without embedded newlines.")
     escaped = new_args.replace("\\", "\\\\").replace('"', '\\"')
     out, count = re.subn(r'^(\s*args\s*=\s*)"[^"]*"', lambda m: f'{m.group(1)}"{escaped}"', toml_text, flags=re.M)
     if count == 0:
@@ -382,11 +385,17 @@ def run_extract_esp_kit(
     mode: str = "full-kit",
     unixnu_toml_override: Path | None = None,
     preserve_boot_args: bool = False,
+    include_vroot: bool = False,
     allow_10bit: bool = False,
     dry_run: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     if mode not in ("full-kit", "upgrade-5"):
         return EXIT_USAGE, {"ok": False, "error": f"--mode must be 'full-kit' or 'upgrade-5' (got {mode!r})"}
+    if preserve_boot_args and unixnu_toml_override is not None:
+        return EXIT_USAGE, {
+            "ok": False,
+            "error": "Cannot combine --preserve-boot-args with --unixnu-toml; choose one.",
+        }
     if str(out_dir).startswith("/dev/"):
         return EXIT_SAFETY, {"ok": False, "error": f"REFUSED: Output directory must not target /dev/: {out_dir}"}
     if not boot_img.is_file():
@@ -447,6 +456,11 @@ def run_extract_esp_kit(
                     "EFI/UniXNU/unixnu.toml inside boot.img."
                 )
                 return EXIT_USAGE, report
+            if "\n" in embedded_args or "\r" in embedded_args:
+                report["error"] = (
+                    "REFUSED: Preserved boot.img unixnu.toml args contain embedded newlines."
+                )
+                return EXIT_SAFETY, report
             toml_text = _replace_entry_args(toml_text, embedded_args)
             emb_ok, emb_errs = validate_unixnu_toml(toml_text, allow_10bit=allow_10bit)
             if not emb_ok:
@@ -475,12 +489,15 @@ def run_extract_esp_kit(
             else:
                 staged["scratch-data.img"] = scratch
 
+        if mode == "full-kit" or include_vroot:
             for suf in OPTIONAL_KERNEL_SUFFIXES:
                 vblob = fat.read_file(f"EFI/UniXNU/Payloads/kernel-stable.macho{suf}")
                 if vblob is None:
                     vblob = fat.read_file(f"EFI/UniXNU/Payloads/kernel.macho{suf}")
                 if vblob is not None:
                     staged[f"kernel-stable.macho{suf}"] = vblob
+                elif include_vroot:
+                    missing.append(f"EFI/UniXNU/Payloads/kernel.macho{suf}")
 
         if missing:
             report["error"] = f"Missing required files inside boot.img FAT32 payload: {', '.join(missing)}"
@@ -546,6 +563,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Copy the kernel `args` string from EFI/UniXNU/unixnu.toml inside --boot-img into the generated dual-slot template (still validated against safety rules).",
     )
+    p.add_argument(
+        "--include-vroot",
+        action="store_true",
+        help="Include kernel-stable.macho.vroot in upgrade-5 mode (and require it in full-kit mode) for cross-anchor self-built kernel upgrades.",
+    )
     p.add_argument("--allow-10bit", action="store_true", help="Allow fb-10bit=1 in unixnu.toml (debug only).")
     p.add_argument("--dry-run", action="store_true", help="Parse and validate boot.img + FAT32 + unixnu.toml without writing files.")
     p.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON output.")
@@ -560,6 +582,7 @@ def main(argv: list[str] | None = None) -> int:
         mode=args.mode,
         unixnu_toml_override=args.unixnu_toml,
         preserve_boot_args=args.preserve_boot_args,
+        include_vroot=args.include_vroot,
         allow_10bit=args.allow_10bit,
         dry_run=args.dry_run,
     )

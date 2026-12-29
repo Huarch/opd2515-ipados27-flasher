@@ -887,7 +887,7 @@ def run_setup(
             f"cp {REMOTE_STAGE_DIR}/UniXNU.efi /mnt/vendor/persist/efisp/UniXNU.efi.tmp; "
             "sync; "
             "mv -f /mnt/vendor/persist/efisp/UniXNU.efi.tmp /mnt/vendor/persist/efisp/UniXNU.efi; "
-            f"if ! grep -Fxq {shlex.quote(menu_line)} /mnt/vendor/persist/efisp/BOOTENTRIES; then "
+            f"if ! grep -Fxq {shlex.quote(menu_line)} /mnt/vendor/persist/efisp/BOOTENTRIES 2>/dev/null; then "
             "  if [ -s /mnt/vendor/persist/efisp/BOOTENTRIES ] && "
             "     [ \"$(tail -c 1 /mnt/vendor/persist/efisp/BOOTENTRIES | wc -l)\" -eq 0 ]; then "
             f"    printf '\\n%s\\n' {shlex.quote(menu_line)} >> /mnt/vendor/persist/efisp/BOOTENTRIES; "

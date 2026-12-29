@@ -100,6 +100,8 @@ cp <dir>/vendor-fw-build/sensors_registry.bin                          <dir>/inp
 cp <dir>/vendor-fw-build/sensors_registry.bin                          <dir>/vendor-fw-out/
 ```
 
+> **ColorOS minor-version `gen80900_zap.mbn` pin note**: Different ColorOS 16 CN minor releases ship slightly different signed `gen80900_zap.mbn` blobs (same `12,088 B` size, e.g. `2d221950…` on `16.0.8.310(CN01)` vs `faf5692a…` on newer builds). If `build-opd2515-drivers.py` reports a SHA-256 pin mismatch on `gen80900_zap.mbn`, update `board/opd2515/configs/gpu-firmware.pins` to match your own tablet's extracted `gen80900_zap.mbn` SHA-256.
+
 ### Step 3 — Configure `unixnu.local.toml`, Select iPadOS 27 Defconfig & Fetch Sources / Official `24A446` IPSW
 
 Create `<dir>/work/UniXNU/unixnu.local.toml` (gitignored):
@@ -143,18 +145,23 @@ unset SDKROOT
 #     (compiles Mesa Turnip ios27, Rust AdrenoMetal bridge, 4K-signed NativeAdrenoMetal.bundle,
 #      wallpapers, AppSync/unixnu-appinst/BacklightMode, and merges Apple 24A446 TrustCaches + owner CDHashes).
 #     Note: board.toml ships with [os_overrides."ipados-27.0.1-24A446".payload.runtime] enabled = false
-#     so incremental kernel rebuilds stay fast; temporarily set enabled = true for the very first
-#     `./unixnu runtime --init-data`, then set it back to false and pin the paths in unixnu.local.toml below.
+#     and omits "AdrenoMetal" from components.include so incremental kernel builds stay fast and do not
+#     require Adreno740 kernel archives. For the very first `./unixnu runtime --init-data`:
+#       1. Temporarily set enabled = true under [os_overrides."ipados-27.0.1-24A446".payload.runtime]
+#          AND temporarily add "AdrenoMetal" to components.include (and ensure tree/patches/mesa/* links
+#          to work/UniXNU/patches/mesa/).
+#       2. Run `./unixnu runtime --init-data`.
+#       3. Set enabled = false AND remove "AdrenoMetal" from components.include before `./unixnu kernel`
+#          (leaving "AdrenoMetal" in components.include causes `./unixnu kernel` to ask for Adreno740).
 ./unixnu runtime --init-data
 ```
 
 Once `runtime/` is generated:
 1. *(256 GB / 512 GB Data seed sizing)* If you want a larger blank `DBRDISK1` Data seed (`64`/`96`/`128 GiB` for 256 GB models, `306 GiB` for 512 GB models), grow the base seed upward with [`grow_data_seed.py`](../scripts/grow_data_seed.py) (see [asset-extraction.md](./asset-extraction.md)).
-2. *(Optional `opd-debugd` + `iconservicesagent` env cleanup)* Compile, 4K-sign, and stage `opd-debugd` / `opd-debug-exec` into `appsync-addon.bin` + `owner-trust.bundle` (also strips any legacy `CI_ENABLE_METAL_GPU` / `FORCE_SOFTWARE_RENDERER` overrides from `xpc/launchd.plist`):
+2. *(Optional developer-only `opd-debugd`)* `opd-debugd` is a developer TCP diagnostic daemon and is **NOT required** to boot, flash, or use GPU/camera/Wi-Fi/audio. Its staging helper (`board/opd2515/tools/opd-debugd/build_and_stage.py`) expects an `appsync-addon.bin` that already contains `xpc/launchd.plist` (which a bare iPadOS 27 `runtime` build does not generate unless `xpc/launchd.plist` is merged from rootfs `/System/Library/xpc/launchd.plist` first). Normal users can skip this step completely:
    ```bash
    cd <dir>
-   python3 board/opd2515/tools/opd-debugd/build_and_stage.py --compile-only   # dry compile check
-   python3 board/opd2515/tools/opd-debugd/build_and_stage.py                # stage + verify CDHashes
+   python3 board/opd2515/tools/opd-debugd/build_and_stage.py --compile-only   # optional compile check only
    ```
 3. *(Optional companion control app)* Build `OPDControl.ipa` locally:
    ```bash
@@ -225,9 +232,12 @@ python3 <flasher-repo>/skills/opd2515-ipados27-flasher/scripts/extract_esp_kit.p
   --out ./local-ipados27-kit
 
 # For 5-second atomic p17 upgrade (`atomic_upgrade_p17.py --upgrade-dir ./esp-update --rotate-to-next`):
+# Add `--include-vroot` when upgrading across a freshly generated local RSA-3072 root anchor so
+# `kernel-stable.macho.vroot` is also rotated (including `stable -> next`) and cold-verified 6/6.
 python3 <flasher-repo>/skills/opd2515-ipados27-flasher/scripts/extract_esp_kit.py \
   --boot-img <dir>/out/opd2515-ipados27.img \
   --mode upgrade-5 \
+  --include-vroot \
   --out ./esp-update
 ```
 
@@ -247,6 +257,7 @@ Builders mixing configs from older community forks often hit avoidable stutter, 
 | **Core iPadOS 27 `unixnu.toml` args** | Keep `fb-bgra=1 fb-half=2 tu-cb=0 dpu-scanout=2 vsync=120 vsync-fixed=1 ca-triple-buffer=1 awdl=1 lite=1` (plus `opd-stage7=2 opd-fastchg=61 touchprobe=2 touchmode=1 buttons=1`). | Matches [unixnu.toml.template](../resources/unixnu.toml.template). Omit `fb-10bit=1` (unless debugging with `--allow-10bit`), omit macOS Boot Guard keys (`fallback`, `max_failures`, `boot_guard_platform`), keep `[ui] scale = 4`, and keep `args < 1020` bytes. |
 | **4K page signing & TrustCache** | Sign every custom Mach-O with `codesign --pagesize 4096` and match CDHashes 1:1 in `owner-trust.bundle`. | iPadOS 27 on OPD2515 runs a 4 KiB page kernel (`CONFIG_XNU_ARM64_16K_PAGES=n`). Missing or 16K-signed CDHashes cause silent AMFI `SIGKILL` of `NativeAdrenoMetal`, `libvulkan_freedreno.dylib`, or helper daemons. |
 | **iPadOS 27 camera opt-outs** | Default Build #50 suppresses ANE-less `BWBackgroundBlurNode`/`PTEffect`/`RingLight`/`LensSmudge` Espresso pipelines and `Camera.app` CPU Quagga churn. | Optional debug overrides if needed: `opd-camera-qr=1` (re-enable `Camera.app` QR), `opd-camera-video-effects=1`, or `opd-camera-gpu-metadata=1`. External USB-C webcams are never altered. |
+| **Migrating from `ShengUfs` (`Max1ne-Caulfield` Wave 4+5) to Build #50 (`disk1: errno 16`)** | **Do NOT run `data-reset=1` before backing up Wave 4+5 data!** Check `p16` size (`>= 20 GiB + DataSeed + 1 GiB`, i.e., `>= 149.004 GiB` for a `128 GiB` seed) and `usbcon` (`OPD2515-DATA` / `NativeRamBlock`). | `ShengUfs` (`native-ufs-root=1`) anchors `SHNGDATA` from the **tail** of `p16` (`p16.last + 1 - 1 GiB - windowBlocks`), whereas Build #50 `Opd2515RootWindows` (`ufsprobe=1 data-persist=2`) anchors `SHNGDATA` from the **head** (`p16.first + 20 GiB`, with `1 GiB` tail guard). When the offset or `scratch-data.img` `seedHash` differs (or `p16 < 149.004 GiB` for 128 GiB), `NativeRamBlock` refuses to overwrite foreign data (`state=7 Kept` or `state=4 window too small`); because `> 2 GiB` (`isBig`) seeds have no volatile RAM fallback, `disk1s1` mounts read-only from the seed and every write returns `kIOReturnNotReady` (`errno 16 / EBUSY`). Running `data-reset=1` initializes Build #50's `[+20 GiB .. -1 GiB]` window and **will overwrite** overlapping Wave 4+5 `SHNGDATA` blocks. |
 
 ---
 
