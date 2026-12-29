@@ -100,7 +100,7 @@ cp <dir>/vendor-fw-build/sensors_registry.bin                          <dir>/inp
 cp <dir>/vendor-fw-build/sensors_registry.bin                          <dir>/vendor-fw-out/
 ```
 
-> **ColorOS minor-version `gen80900_zap.mbn` pin note**: Different ColorOS 16 CN minor releases ship slightly different signed `gen80900_zap.mbn` blobs (same `12,088 B` size, e.g. `2d221950…` on `16.0.8.310(CN01)` vs `faf5692a…` on newer builds). If `build-opd2515-drivers.py` reports a SHA-256 pin mismatch on `gen80900_zap.mbn`, update `board/opd2515/configs/gpu-firmware.pins` to match your own tablet's extracted `gen80900_zap.mbn` SHA-256.
+> **ColorOS minor-version & per-unit `.pins` note**: Different ColorOS 16 CN minor releases ship slightly different signed `gen80900_zap.mbn` (`12,088 B`, e.g. `2d221950…` on `16.0.8.310(CN01)` vs `faf5692a…` on newer builds) and `vpu40_1v.mbn` (`2,478,792 B`, e.g. `6625c0f0…` on `16.0.10.501(CN01)`) blobs, and `sensors_registry.bin` is factory-calibrated per unit (both size and SHA-256 can differ across devices). If `build-opd2515-drivers.py` reports a SHA-256/size pin mismatch on any of these own-device blobs, update the corresponding entry in `board/opd2515/configs/{gpu-firmware,video-firmware,sensors-registry}.pins` to match your own tablet's extracted file.
 
 ### Step 3 — Configure `unixnu.local.toml`, Select iPadOS 27 Defconfig & Fetch Sources / Official `24A446` IPSW
 
@@ -158,16 +158,33 @@ unset SDKROOT
 
 Once `runtime/` is generated:
 1. *(256 GB / 512 GB Data seed sizing)* If you want a larger blank `DBRDISK1` Data seed (`64`/`96`/`128 GiB` for 256 GB models, `306 GiB` for 512 GB models), grow the base seed upward with [`grow_data_seed.py`](../scripts/grow_data_seed.py) (see [asset-extraction.md](./asset-extraction.md)).
-2. *(Optional developer-only `opd-debugd`)* `opd-debugd` is a developer TCP diagnostic daemon and is **NOT required** to boot, flash, or use GPU/camera/Wi-Fi/audio. Its staging helper (`board/opd2515/tools/opd-debugd/build_and_stage.py`) expects an `appsync-addon.bin` that already contains `xpc/launchd.plist` (which a bare iPadOS 27 `runtime` build does not generate unless `xpc/launchd.plist` is merged from rootfs `/System/Library/xpc/launchd.plist` first). Normal users can skip this step completely:
+2. *(Recommended — Custom `BlueTool` for iPadOS 27 WCN7750 Bluetooth & `/usr/sbin` overlay)* A bare iPadOS 27 `runtime` build does not stage `sbin/BlueTool` into `appsync-addon.bin`. Without it, stock Apple `/usr/sbin/BlueTool` times out waiting for `AppleOLYHAL` (`kMGQWifiVendor`) and causes `bluetoothd` to emit a ~1 MB `BT BlueTool Stuck (0xbd15dead)` stackshot every ~31 s; additionally, kernel patch `0047` only mounts the `/private/var/ngpu/sbin -> /usr/sbin` overlay when `/private/var/ngpu/sbin/BlueTool` is present. Compile and 4K-sign `board/opd2515/tools/BlueTool.c` for `iphoneos` (`arm64e`), stage it into `appsync-addon.bin`, and append its CDHash to `owner-trust.bundle`:
+   ```bash
+   RT="<dir>/work/UniXNU/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/runtime"
+   IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+   mkdir -p /tmp/opd-bt-stage/sbin
+   xcrun --sdk iphoneos clang -arch arm64e -mios-version-min=18.0 -isysroot "$IOS_SDK" \
+     -O2 -Wall -Wextra "<dir>/board/opd2515/tools/BlueTool.c" -o /tmp/opd-bt-stage/sbin/BlueTool
+   codesign --force --sign - --pagesize 4096 \
+     --identifier com.apple.BlueTool \
+     --entitlements "<dir>/board/opd2515/tools/BlueTool.entitlements.plist" \
+     /tmp/opd-bt-stage/sbin/BlueTool
+   BT_CDHASH="$(codesign -dvv /tmp/opd-bt-stage/sbin/BlueTool 2>&1 | awk -F= '/^CDHash=/{print $2}')"
+   python3 "<dir>/work/UniXNU/scripts/addon-add-dir.py" \
+     "$RT/appsync-addon.bin" "$RT/appsync-addon.bin" sbin /tmp/opd-bt-stage/sbin
+   python3 "<dir>/work/UniXNU/scripts/trust-append-module.py" \
+     "$RT/owner-trust.bundle" "$RT/owner-trust.bundle" "$BT_CDHASH"
+   ```
+3. *(Optional developer-only `opd-debugd`)* `opd-debugd` is a developer TCP diagnostic daemon and is **NOT required** to boot, flash, or use GPU/camera/Wi-Fi/audio. Its staging helper (`board/opd2515/tools/opd-debugd/build_and_stage.py`) expects an `appsync-addon.bin` that already contains `xpc/launchd.plist` (which a bare iPadOS 27 `runtime` build does not generate unless `xpc/launchd.plist` is merged from rootfs `/System/Library/xpc/launchd.plist` first), and runtime launch also relies on `sbin/BlueTool` above so kernel patch `0047` mounts the `/usr/sbin` overlay. Normal users can skip this step completely:
    ```bash
    cd <dir>
    python3 board/opd2515/tools/opd-debugd/build_and_stage.py --compile-only   # optional compile check only
    ```
-3. *(Optional companion control app)* Build `OPDControl.ipa` locally:
+4. *(Optional companion control app)* Build `OPDControl.ipa` locally:
    ```bash
    python3 tools/ios/OPDControl/build_ipa.py
    ```
-4. Pin the generated runtime files in `<dir>/work/UniXNU/unixnu.local.toml` (and keep `enabled = false` under `[os_overrides."ipados-27.0.1-24A446".payload.runtime]` in `board.toml` so future kernel rebuilds preserve your Data UUID and skip recompiling Mesa/Rust):
+5. Pin the generated runtime files in `<dir>/work/UniXNU/unixnu.local.toml` (and keep `enabled = false` under `[os_overrides."ipados-27.0.1-24A446".payload.runtime]` in `board.toml` so future kernel rebuilds preserve your Data UUID and skip recompiling Mesa/Rust):
    ```toml
    owner_trust_cache = "out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/runtime/owner-trust.bundle"
    gpu_addon         = "out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/runtime/appsync-addon.bin"
