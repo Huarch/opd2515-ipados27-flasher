@@ -756,6 +756,8 @@ class TestSetupDualbootP17(unittest.TestCase):
             self.assertTrue(r2["completed"])
             self.assertFalse(r2["reboot_required"])
             self.assertIn("mkfs.vfat -F 32 -S 4096", "\n".join(phase2_cmds))
+            self.assertIn("newfs_msdos -F 32 -S 4096 -c 1 -L UNIXNU_ESP", "\n".join(phase2_cmds))
+            self.assertIn("tail -c 1 /mnt/vendor/persist/efisp/BOOTENTRIES | wc -l", "\n".join(phase2_cmds))
             self.assertNotIn("sgdisk --delete=16", "\n".join(phase2_cmds))
 
     def test_256gb_118g_p16_passes_headroom_without_explicit_data_gib(self):
@@ -1502,7 +1504,13 @@ class TestExtractIpswIpados27(unittest.TestCase):
 
 
 class TestExtractEspKit(unittest.TestCase):
-    def _make_boot_img(self, base: Path, bytes_per_sector: int = 512) -> tuple[Path, dict[str, bytes]]:
+    def _make_boot_img(
+        self,
+        base: Path,
+        bytes_per_sector: int = 512,
+        extra_files: dict[str, bytes] | None = None,
+    ) -> tuple[Path, dict[str, bytes]]:
+        base.mkdir(parents=True, exist_ok=True)
         fat_files = {
             "EFI/UniXNU/Drivers/DarwinBoot.efi": b"MZ_DARWINBOOT_" * 40,
             "EFI/UniXNU/Payloads/kernel.macho": b"FEEDFACF_MACH_" * 120,
@@ -1512,6 +1520,8 @@ class TestExtractEspKit(unittest.TestCase):
             "EFI/UniXNU/Payloads/kernel.macho.vroot": b"VROOT_BLOB_" * 20,
             "EFI/UniXNU/Payloads/scratch-data.img": b"DBRDISK1_SCR_" * 30,
         }
+        if extra_files:
+            fat_files.update(extra_files)
         unixnu_efi = b"MZ_UNIXNU_EFI_" * 50
         fat_img = make_synthetic_fat32(fat_files, bytes_per_sector=bytes_per_sector)
         boot_bytes = make_android_boot_v0(unixnu_efi, fat_img, page_size=4096)
@@ -1561,6 +1571,31 @@ class TestExtractEspKit(unittest.TestCase):
             code, rep = extract_esp.run_extract_esp_kit(boot_p, base / "out", unixnu_toml_override=bad_toml)
             self.assertEqual(code, extract_esp.EXIT_SAFETY, rep)
             self.assertIn("Boot Guard", rep["error"])
+
+    def test_preserve_boot_args_keeps_embedded_args_and_enforces_safety(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            custom_args = "cpus=8 smp=1 fb-bgra=1 tu-cb=0 touchspi=20 backlight=1 bt=1 native-ufs-root=1"
+            embedded_toml = (
+                'version = 1\n\n[[entry]]\nid = "ipados27"\ntype = "xnu"\n'
+                f'path = "Payloads/kernel.macho"\nargs = "{custom_args}"\n'
+            ).encode("utf-8")
+            boot_p, _ = self._make_boot_img(base, extra_files={"EFI/UniXNU/unixnu.toml": embedded_toml})
+            out_dir = base / "preserved"
+            code, rep = extract_esp.run_extract_esp_kit(boot_p, out_dir, mode="full-kit", preserve_boot_args=True)
+            self.assertEqual(code, extract_esp.EXIT_OK, rep)
+            self.assertTrue(rep.get("preserved_boot_args"))
+            rendered = (out_dir / "unixnu.toml").read_text(encoding="utf-8")
+            self.assertEqual(rendered.count(f'args = "{custom_args}"'), 2)
+
+            bad_embedded = (
+                'version = 1\n\n[[entry]]\nid = "ipados27"\ntype = "xnu"\n'
+                'path = "Payloads/kernel.macho"\nargs = "cpus=8 fb-bgra=1 tu-cb=0 fb-10bit=1"\n'
+            ).encode("utf-8")
+            boot_bad, _ = self._make_boot_img(base / "bad", extra_files={"EFI/UniXNU/unixnu.toml": bad_embedded})
+            c_bad, r_bad = extract_esp.run_extract_esp_kit(boot_bad, base / "bad_out", preserve_boot_args=True)
+            self.assertEqual(c_bad, extract_esp.EXIT_SAFETY, r_bad)
+            self.assertIn("fb-10bit=1", r_bad["error"])
 
 
 class TestGrowDataSeed(unittest.TestCase):

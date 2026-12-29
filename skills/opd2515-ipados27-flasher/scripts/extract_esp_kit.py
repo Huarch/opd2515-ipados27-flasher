@@ -344,11 +344,44 @@ def validate_unixnu_toml(toml_text: str, allow_10bit: bool = False) -> tuple[boo
     return len(errors) == 0, errors
 
 
+def _extract_embedded_boot_args(fat: PureFat32Reader) -> str | None:
+    """Extract the first entry's `args` string from EFI/UniXNU/unixnu.toml inside boot.img."""
+    raw = fat.read_file("EFI/UniXNU/unixnu.toml")
+    if raw is None:
+        return None
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        import tomllib  # Python 3.11+
+        parsed = tomllib.loads(text)
+        entries = parsed.get("entry")
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and isinstance(entry.get("args"), str) and entry["args"].strip():
+                    return entry["args"].strip()
+    except Exception:
+        pass
+    for line in text.splitlines():
+        m = re.match(r'^\s*args\s*=\s*"([^"]*)"\s*(?:#.*)?$', line)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+    return None
+
+
+def _replace_entry_args(toml_text: str, new_args: str) -> str:
+    """Replace `args = "..."` on all [[entry]] lines while keeping the dual-slot template structure."""
+    escaped = new_args.replace("\\", "\\\\").replace('"', '\\"')
+    out, count = re.subn(r'^(\s*args\s*=\s*)"[^"]*"', lambda m: f'{m.group(1)}"{escaped}"', toml_text, flags=re.M)
+    if count == 0:
+        raise ValueError("Template unixnu.toml contains no replaceable `args = \"...\"` lines.")
+    return out
+
+
 def run_extract_esp_kit(
     boot_img: Path,
     out_dir: Path,
     mode: str = "full-kit",
     unixnu_toml_override: Path | None = None,
+    preserve_boot_args: bool = False,
     allow_10bit: bool = False,
     dry_run: bool = False,
 ) -> tuple[int, dict[str, Any]]:
@@ -405,6 +438,26 @@ def run_extract_esp_kit(
                 missing.append(f"EFI/UniXNU/Payloads/kernel.macho{suf}")
             else:
                 staged[f"kernel-stable.macho{suf}"] = blob
+
+        if preserve_boot_args and unixnu_toml_override is None:
+            embedded_args = _extract_embedded_boot_args(fat)
+            if embedded_args is None:
+                report["error"] = (
+                    "REFUSED: --preserve-boot-args requested, but no valid `args` found in "
+                    "EFI/UniXNU/unixnu.toml inside boot.img."
+                )
+                return EXIT_USAGE, report
+            toml_text = _replace_entry_args(toml_text, embedded_args)
+            emb_ok, emb_errs = validate_unixnu_toml(toml_text, allow_10bit=allow_10bit)
+            if not emb_ok:
+                report["error"] = (
+                    "REFUSED: Preserved boot.img unixnu.toml args failed safety validation: "
+                    + "; ".join(emb_errs)
+                )
+                report["toml_errors"] = emb_errs
+                return EXIT_SAFETY, report
+            report["preserved_boot_args"] = True
+            report["preserved_boot_args_bytes"] = len(embedded_args.encode("utf-8"))
 
         staged["unixnu.toml"] = toml_text.encode("utf-8")
 
@@ -488,6 +541,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="full-kit: for setup_dualboot_p17.py --payload-dir; upgrade-5: exact 5-file bundle for atomic_upgrade_p17.py.",
     )
     p.add_argument("--unixnu-toml", type=Path, default=None, help="Optional custom unixnu.toml (default: resources/unixnu.toml.template).")
+    p.add_argument(
+        "--preserve-boot-args",
+        action="store_true",
+        help="Copy the kernel `args` string from EFI/UniXNU/unixnu.toml inside --boot-img into the generated dual-slot template (still validated against safety rules).",
+    )
     p.add_argument("--allow-10bit", action="store_true", help="Allow fb-10bit=1 in unixnu.toml (debug only).")
     p.add_argument("--dry-run", action="store_true", help="Parse and validate boot.img + FAT32 + unixnu.toml without writing files.")
     p.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON output.")
@@ -501,6 +559,7 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=args.out,
         mode=args.mode,
         unixnu_toml_override=args.unixnu_toml,
+        preserve_boot_args=args.preserve_boot_args,
         allow_10bit=args.allow_10bit,
         dry_run=args.dry_run,
     )
