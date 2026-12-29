@@ -1,12 +1,12 @@
 ---
 name: opd2515-ipados27-flasher
 description: >-
-  Guides reproducing the Build #50 pure-source patchset locally (apply_build50_patches.py),
-  local zero-binary asset extraction (own-device Android firmware, user-supplied
-  iPadOS 27 IPSW / SHNGROOT v2, DBRDISK1 Data seeds, Boot v0 ESP kits), safe lossless
+  Guides reproducing the Build #51.3 (and archived Build #50) pure-source patchset locally
+  (apply_build50_patches.py), local zero-binary asset extraction (own-device Android firmware,
+  user-supplied iPadOS 27 IPSW / SHNGROOT v2, DBRDISK1 Data seeds, Boot v0 ESP kits), safe lossless
   Android and iPadOS 27 untethered dual-boot installation, 5-second atomic p17 kernel
   upgrades, 1-minute factory rollback, and boot troubleshooting on OPPO Pad Mini
-  (OPD2515 / OP6548L1). Use when the user asks to apply Build #50 patches or build
+  (OPD2515 / OP6548L1). Use when the user asks to apply Build #51.3 / Build #50 patches or build
   from source, extract firmware or IPSW assets, preflight, back up, create p17
   unixnu_esp, flash or upgrade iPadOS 27 kernels, roll back dual-boot, or diagnose
   GBL/SuperFb/UniXNU boot issues on OPD2515.
@@ -30,9 +30,9 @@ All scripts accept `--dry-run`, `--json`, and (for ADB scripts) `--serial <adb-s
 
 ---
 
-## Workflow 0 (Optional — Build #50 From Source)
+## Workflow 0 (Optional — Build #51.3 From Source)
 
-Reproduce **Build #50 (`b50-e062734a`)** locally on an Apple Silicon Mac from the 6 pure-text upstream patches under `patches/build50/` (`0` Apple/OPPO binaries in repo; see [references/BUILD_FROM_SOURCE.md](./references/BUILD_FROM_SOURCE.md) for the full 6-step local build, 4K signing, and `gpuprobe=215` / `usbcon` checklist):
+Reproduce **Build #51.3 (`b51_3-a6f551bb`)** locally on an Apple Silicon Mac from the 6 pure-text upstream patches under `patches/build51_3/` (`0` Apple/OPPO binaries in repo; legacy Build #50 remains archived at `patches/build50/`; see [references/BUILD_FROM_SOURCE.md](./references/BUILD_FROM_SOURCE.md) for the full 6-step local build, 4K signing, and `gpuprobe=215` / `usbcon` checklist):
 
 1. **Verify patch integrity & zero-binary hygiene offline** ([apply_build50_patches.py](./scripts/apply_build50_patches.py)):
    ```bash

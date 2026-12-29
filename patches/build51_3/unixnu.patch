@@ -1,0 +1,1746 @@
+diff --git a/patches/xnu-12377/native-4k-shared-region-slide.patch b/patches/xnu-12377/native-4k-shared-region-slide.patch
+index dfb478c..e70f47a 100644
+--- a/patches/xnu-12377/native-4k-shared-region-slide.patch
++++ b/patches/xnu-12377/native-4k-shared-region-slide.patch
+@@ -134,7 +134,7 @@
+  } *shared_region_pager_t;
+  #define SHARED_REGION_PAGER_NULL        ((shared_region_pager_t) NULL)
+  
+-@@ -472,9 +476,199 @@
++@@ -472,9 +476,211 @@
+  {
+  	panic("shared_region_pager_data_initialize: should never get called");
+  	return KERN_FAILURE;
+@@ -156,30 +156,42 @@
+ +	vm_prot_t prot;
+ +	kern_return_t error_code;
+ +	vm_fault_return_t vmfr;
+++	struct vm_object_fault_info local_fault;
+ +
+ +retry:
+++	local_fault = *fault_info;
+++	local_fault.lo_offset = backing_offset;
+++	local_fault.hi_offset = backing_offset + PAGE_SIZE;
+ +	vm_page_grab_prime();
+ +	vm_object_lock(object);
+ +	vm_object_paging_begin(object);
+ +	error_code = 0;
+ +	prot = VM_PROT_READ;
+ +	page = VM_PAGE_NULL;
+++	top_page = VM_PAGE_NULL;
+ +	vmfr = vm_fault_page(object, backing_offset, VM_PROT_READ, FALSE, FALSE, &prot, &page, &top_page, NULL,
+-+	    &error_code, FALSE, fault_info, NULL);
+++	    &error_code, FALSE, &local_fault, NULL);
+ +	switch (vmfr) {
+ +	case VM_FAULT_SUCCESS:
+ +		break;
+ +	case VM_FAULT_RETRY:
+ +		goto retry;
+ +	case VM_FAULT_MEMORY_SHORTAGE:
+-+		if (vm_page_wait(fault_info->interruptible)) {
+++		if (vm_page_wait(local_fault.interruptible)) {
+ +			goto retry;
+ +		}
+-+		return KERN_RESOURCE_SHORTAGE;
+++		ktriage_record(thread_tid(current_thread()), KDBG_TRIAGE_EVENTID(KDBG_TRIAGE_SUBSYS_SHARED_REGION, KDBG_TRIAGE_RESERVED, KDBG_TRIAGE_SHARED_REGION_PAGER_MEMORY_SHORTAGE), 0 /* arg */);
+++		OS_FALLTHROUGH;
+++	case VM_FAULT_INTERRUPTED:
+++		return MACH_SEND_INTERRUPTED;
+ +	case VM_FAULT_SUCCESS_NO_VM_PAGE:
+ +		vm_object_paging_end(object);
+ +		vm_object_unlock(object);
+-+		return KERN_MEMORY_ERROR;
+++		OS_FALLTHROUGH;
+++	case VM_FAULT_MEMORY_ERROR:
+++		return error_code ? error_code : KERN_MEMORY_ERROR;
+++	case VM_FAULT_BUSY:
+++		return KERN_ALREADY_WAITING;
+ +	default:
+ +		return KERN_MEMORY_ERROR;
+ +	}
+@@ -334,7 +346,7 @@
+   * shared_region_pager_data_request()
+   *
+   * Handles page-in requests from VM.
+-@@ -707,6 +901,49 @@
++@@ -707,6 +913,53 @@
+  		 * Process the original contents of the source page
+  		 * into the destination page.
+  		 */
+@@ -367,6 +379,10 @@
+ +					top_page = VM_PAGE_NULL;
+ +				}
+ +				kr = shared_region_pager_slide_part(pager, dst_vaddr, offset_in_backing_object, slide_start_address, &fault_info);
+++				if (kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING) {
+++					retval = kr;
+++					goto done;
+++				}
+ +				if (kr != KERN_SUCCESS) {
+ +					if (panic_on_dyld_issue) {
+ +						panic("%s(): shared region 4 KiB part slide error %d", __func__, kr);
+@@ -384,7 +400,7 @@
+  		for (offset_in_page = 0;
+  		    offset_in_page < PAGE_SIZE;
+  		    offset_in_page += slide_info_page_size) {
+-@@ -789,6 +1026,9 @@
++@@ -789,6 +1042,9 @@
+  			shared_region_pager_slid++;
+  		}
+  
+@@ -394,7 +410,7 @@
+  		assert(VM_PAGE_OBJECT(src_page) == src_page_object);
+  		assert(src_page->vmp_busy);
+  		assert(src_page_object->paging_in_progress > 0);
+-@@ -989,6 +1229,12 @@
++@@ -989,6 +1245,12 @@
+  			pager->srp_slide_info = NULL;
+  		}
+  
+@@ -407,7 +423,7 @@
+  		if (pager->srp_header.mo_control != MEMORY_OBJECT_CONTROL_NULL) {
+  			memory_object_control_deallocate(pager->srp_header.mo_control);
+  			pager->srp_header.mo_control = MEMORY_OBJECT_CONTROL_NULL;
+-@@ -1180,6 +1426,10 @@
++@@ -1180,6 +1442,10 @@
+  	pager->srp_header.mo_control = MEMORY_OBJECT_CONTROL_NULL;
+  	pager->srp_header.mo_last_unmap_ctid = 0;
+  
+diff --git a/scripts/appsync/BacklightMode.m b/scripts/appsync/BacklightMode.m
+index fd6a80e..61f829f 100644
+--- a/scripts/appsync/BacklightMode.m
++++ b/scripts/appsync/BacklightMode.m
+@@ -1,31 +1,115 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // CoreBrightness on iPadOS 27 selects VMBLControl when MobileGestalt reports IsVirtualDevice, and that control drops every brightness
+ // request. The board reports a virtual platform for AMFI (ADT vmm-present) and many other frameworks read the same answer, so it stays
+-// true. Only backboardd's choice changes: initBLControl: gets the mode a physical device gets (1 instead of 3).
++// true. Only backboardd's choice changes: initBLControl: gets the mode a physical device gets (1 instead of 3), and
++// useSyncBrightnessTransactionForDisplay: answers NO so brightness updates go to the backlight service as brightness-nits rather than
++// QuartzCore's frame-synchronous DCP path (which has no handler registered here).
+ #import <Foundation/Foundation.h>
+ #import <objc/runtime.h>
+ #import <dlfcn.h>
++#import <os/log.h>
+ #import <stdlib.h>
+ #import <string.h>
++#import <sys/sysctl.h>
+ 
+ static BOOL (*originalInit)(id, SEL, long long);
++static BOOL (*originalUseSync)(id, SEL, id);
++static volatile int useSyncLogged;
++
++static BOOL bootArgSet(const char *key) {
++    char args[2048] = {};
++    size_t size = sizeof(args) - 1;
++    if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) return NO;
++    args[sizeof(args) - 1] = 0;
++    const size_t length = strlen(key);
++    for (const char *at = args; (at = strstr(at, key)) != NULL; at += length) {
++        if ((at == args || at[-1] == ' ') && (at[length] == 0 || at[length] == ' ')) {
++            return YES;
++        }
++    }
++    return NO;
++}
+ 
+ static BOOL initBLControl(id self, SEL command, long long mode) {
+     return originalInit(self, command, mode == 3 ? 1 : mode);
+ }
+ 
++static BOOL useSyncBrightness(id self, SEL command, id display) {
++    BOOL ios = originalUseSync(self, command, display);
++    if (ios && __atomic_fetch_add(&useSyncLogged, 1, __ATOMIC_RELAXED) < 16) {
++        os_log(OS_LOG_DEFAULT,
++               "[UniXNU backlight] useSyncBrightnessTransactionForDisplay: answered NO (iOS said YES) for display %{public}@",
++               display ? NSStringFromClass([display class]) : @"(nil)");
++    }
++    return NO;
++}
++
++static void disableSyncBrightnessTransaction(const char *image) {
++    if (bootArgSet("opd-bl-sync=1") || bootArgSet("oneios-bl-sync=1")) {
++        os_log(OS_LOG_DEFAULT, "[UniXNU backlight] opd-bl-sync=1: CoreBrightness keeps frame-synchronous brightness");
++        return;
++    }
++    SEL selector = sel_registerName("useSyncBrightnessTransactionForDisplay:");
++    Class found = Nil;
++    Class first = objc_getClass("BLControl");
++    if (first && class_getInstanceMethod(first, selector)) found = first;
++    unsigned count = 0;
++    const char **names = found ? NULL : objc_copyClassNamesForImage(image, &count);
++    for (unsigned i = 0; names && i < count && !found; i++) {
++        Class cls = objc_getClass(names[i]);
++        unsigned n = 0;
++        Method *methods = cls ? class_copyMethodList(cls, &n) : NULL;
++        for (unsigned j = 0; j < n && !found; j++) {
++            if (method_getName(methods[j]) == selector) found = cls;
++        }
++        free(methods);
++    }
++    free(names);
++    if (!found) {
++        os_log_error(OS_LOG_DEFAULT, "[UniXNU backlight] useSyncBrightnessTransactionForDisplay: class not found; inactive");
++        return;
++    }
++    const void *hookKey = (const void *)sel_registerName("opd_useSyncBrightnessHooked");
++    @synchronized(found) {
++        if (objc_getAssociatedObject(found, hookKey)) {
++            return;
++        }
++        Method method = class_getInstanceMethod(found, selector);
++        char rtype[16] = "";
++        char atype[16] = "";
++        if (method) {
++            method_getReturnType(method, rtype, sizeof(rtype));
++            method_getArgumentType(method, 2, atype, sizeof(atype));
++        }
++        if (!method || method_getNumberOfArguments(method) != 3 || !rtype[0] || !strchr("Bc", rtype[0]) || atype[0] != '@') {
++            os_log_error(OS_LOG_DEFAULT,
++                         "[UniXNU backlight] useSyncBrightnessTransactionForDisplay: ABI mismatch on %s (ret '%s', arg '%s'); inactive",
++                         class_getName(found), rtype, atype);
++            return;
++        }
++        originalUseSync = (BOOL (*)(id, SEL, id))method_setImplementation(method, (IMP)useSyncBrightness);
++        objc_setAssociatedObject(found, hookKey, @YES, OBJC_ASSOCIATION_RETAIN);
++        os_log(OS_LOG_DEFAULT,
++               "[UniXNU backlight] frame-synchronous brightness off (useSyncBrightnessTransactionForDisplay: of %s)",
++               class_getName(found));
++    }
++}
++
+ __attribute__((constructor)) static void start(void) {
+-    if (strcmp(getprogname(), "backboardd")) return;
++    const char *prog = getprogname();
++    if (!prog || strcmp(prog, "backboardd")) return;
+     @autoreleasepool {
+-        dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW);
++        static const char image[] = "/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness";
++        dlopen(image, RTLD_NOW);
+         Method method = class_getInstanceMethod(objc_getClass("BrightnessSystemInternal"), sel_registerName("initBLControl:"));
+         char type[16] = "";
+         if (method) method_getArgumentType(method, 2, type, sizeof(type));
+         if (!method || method_getNumberOfArguments(method) != 3 || !strchr("qQlL", type[0]) || !type[0]) {
+             NSLog(@"[UniXNU backlight] initBLControl: ABI mismatch; inactive");
+-            return;
++        } else {
++            originalInit = (BOOL (*)(id, SEL, long long))method_setImplementation(method, (IMP)initBLControl);
++            NSLog(@"[UniXNU backlight] physical brightness control selected");
+         }
+-        originalInit = (void *)method_setImplementation(method, (IMP)initBLControl);
+-        NSLog(@"[UniXNU backlight] physical brightness control selected");
++        disableSyncBrightnessTransaction(image);
+     }
+ }
+diff --git a/scripts/appsync/appinst.m b/scripts/appsync/appinst.m
+index 20dbee0..3ce6310 100644
+--- a/scripts/appsync/appinst.m
++++ b/scripts/appsync/appinst.m
+@@ -1,46 +1,186 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+-// Uses AppSync appinst's LSApplicationWorkspace install entry point.
++// Installs a decrypted/ad-hoc IPA on iPadOS 27 (24A446) via InstallCoordination
++// (IXAppInstallCoordinator + MIInstallOptions), falling back to LSApplicationWorkspace
++// on older OS versions where InstallCoordination simple SPI is absent.
+ #import <Foundation/Foundation.h>
+-#import <objc/runtime.h>
+ #import <dlfcn.h>
++#import <objc/message.h>
++#import <objc/runtime.h>
++#import <stdio.h>
++#import <sys/stat.h>
++#import <unistd.h>
+ 
+-@interface NSObject (UniXNUInstall)
+-+ (id)defaultWorkspace;
+-- (BOOL)installApplication:(NSURL *)url withOptions:(NSDictionary *)options error:(NSError **)error;
+-@end
++#ifndef APPINST_STAGING_ROOT
++#define APPINST_STAGING_ROOT "/private/var/tmp"
++#endif
+ 
+-int main(int argc, const char **argv) {
+-    @autoreleasepool {
+-        if (argc != 2 && argc != 3) {
+-            fprintf(stderr, "usage: unixnu-appinst [BUNDLE_ID] FILE.ipa\n");
+-            return 2;
++static BOOL installViaInstallCoordination(NSURL *ipaURL, NSString *bundleID, NSString **installedOut, NSError **errorOut) {
++#ifndef APPINST_HOST_TEST
++    dlopen("/System/Library/PrivateFrameworks/InstalledContentLibrary.framework/InstalledContentLibrary", RTLD_NOW);
++    dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation", RTLD_NOW);
++    dlopen("/System/Library/PrivateFrameworks/InstallCoordination.framework/InstallCoordination", RTLD_NOW);
++#endif
++    Class coordCls = objc_getClass("IXAppInstallCoordinator");
++    Class optCls   = objc_getClass("MIInstallOptions");
++    SEL installSel = sel_registerName("installApplication:consumeSource:options:completion:");
++    if (!coordCls || !optCls || !class_getClassMethod(coordCls, installSel)) {
++        return NO; // Signal caller to try legacy fallback
++    }
++
++    NSMutableDictionary *legacy = [NSMutableDictionary dictionaryWithDictionary:@{
++        @"PackageType": @"Customer",
++    }];
++    if (bundleID.length) legacy[@"CFBundleIdentifier"] = bundleID;
++
++    SEL legacyInitSel = sel_registerName("initWithLegacyOptionsDictionary:");
++    id opts = nil;
++    if ([optCls instancesRespondToSelector:legacyInitSel]) {
++        opts = ((id(*)(id, SEL, id))objc_msgSend)([optCls alloc], legacyInitSel, legacy);
++    }
++    if (!opts) opts = [optCls new];
++
++    SEL setTargetSel = sel_registerName("setInstallTargetType:");
++    if ([opts respondsToSelector:setTargetSel]) {
++        // 1 = MIInstallTargetTypeUser
++        ((void(*)(id, SEL, NSUInteger))objc_msgSend)(opts, setTargetSel, (NSUInteger)1);
++    }
++    SEL setUserInitSel = sel_registerName("setUserInitiated:");
++    if ([opts respondsToSelector:setUserInitSel]) {
++        ((void(*)(id, SEL, BOOL))objc_msgSend)(opts, setUserInitSel, YES);
++    }
++
++    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
++    __block NSString *gotID = nil;
++    __block NSError *gotErr = nil;
++
++    // On iPadOS 27 (24A446), completion is invoked as (NSString *bundleID, NSError *error).
++    // Handle (NSError *, nil) defensively as well in case an alternate ABI passes NSError first.
++    void (^completion)(id, id) = ^(id first, id second) {
++        if ([first isKindOfClass:[NSError class]]) {
++            gotErr = (NSError *)first;
++        } else {
++            if ([first isKindOfClass:[NSString class]]) gotID = (NSString *)first;
++            if ([second isKindOfClass:[NSError class]]) gotErr = (NSError *)second;
+         }
+-        dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW);
+-        Class cls = objc_getClass("LSApplicationWorkspace");
+-        if (![cls respondsToSelector:@selector(defaultWorkspace)]) return 3;
+-        id workspace = [cls defaultWorkspace];
+-        if (![workspace respondsToSelector:@selector(installApplication:withOptions:error:)]) return 3;
+-        NSFileManager *files = NSFileManager.defaultManager;
+-        NSString *directory = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+-        NSError *error = nil;
+-        if (![files createDirectoryAtPath:directory withIntermediateDirectories:NO
+-            attributes:@{NSFilePosixPermissions: @0755} error:&error]) {
+-            NSLog(@"%@", error); return 4;
++        dispatch_semaphore_signal(sem);
++    };
++
++    ((void(*)(id, SEL, id, BOOL, id, id))objc_msgSend)(coordCls, installSel, ipaURL, NO, opts, completion);
++    long timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_SEC)));
++    if (timedOut != 0) {
++        if (errorOut) {
++            *errorOut = [NSError errorWithDomain:@"org.unixnu.appinst"
++                                            code:60
++                                        userInfo:@{NSLocalizedDescriptionKey: @"InstallCoordination timed out after 300s"}];
+         }
+-        NSString *copy = [directory stringByAppendingPathComponent:@"install.ipa"];
+-        BOOL installed = NO;
+-        @try {
+-            // MobileInstallation may consume the input. Keep the caller's IPA.
+-            if ([files copyItemAtPath:@(argv[argc - 1]) toPath:copy error:&error])
+-                installed = [workspace installApplication:[NSURL fileURLWithPath:copy]
+-                    withOptions:argc == 3 ? @{@"CFBundleIdentifier": @(argv[1]), @"ApplicationType": @"User"} :
+-                        @{@"ApplicationType": @"User"} error:&error];
+-            if (!installed) NSLog(@"Install failed: %@", error);
+-        } @catch (NSException *exception) {
+-            NSLog(@"Install exception: %@", exception);
+-        } @finally {
+-            [files removeItemAtPath:directory error:NULL];
++        return YES; // Attempted IX path; do not silently mask timeout with legacy fallback
++    }
++
++    if (installedOut) *installedOut = gotID;
++    if (errorOut) *errorOut = gotErr;
++    return YES;
++}
++
++static BOOL installViaLegacyWorkspace(NSURL *ipaURL, NSString *bundleID, NSError **errorOut) {
++#ifndef APPINST_HOST_TEST
++    dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW);
++#endif
++    Class cls = objc_getClass("LSApplicationWorkspace");
++    SEL defaultSel = sel_registerName("defaultWorkspace");
++    SEL installSel = sel_registerName("installApplication:withOptions:error:");
++    if (!cls || ![cls respondsToSelector:defaultSel]) {
++        if (errorOut) {
++            *errorOut = [NSError errorWithDomain:@"org.unixnu.appinst"
++                                            code:3
++                                        userInfo:@{NSLocalizedDescriptionKey: @"Neither InstallCoordination nor LSApplicationWorkspace is available"}];
+         }
+-        return installed ? 0 : 1;
++        return NO;
++    }
++    id workspace = ((id(*)(id, SEL))objc_msgSend)(cls, defaultSel);
++    if (!workspace || ![workspace respondsToSelector:installSel]) {
++        if (errorOut) {
++            *errorOut = [NSError errorWithDomain:@"org.unixnu.appinst"
++                                            code:3
++                                        userInfo:@{NSLocalizedDescriptionKey: @"LSApplicationWorkspace installer selector unavailable"}];
++        }
++        return NO;
++    }
++    NSDictionary *options = bundleID.length
++        ? @{@"CFBundleIdentifier": bundleID, @"ApplicationType": @"User"}
++        : @{@"ApplicationType": @"User"};
++    return ((BOOL(*)(id, SEL, id, id, NSError **))objc_msgSend)(workspace, installSel, ipaURL, options, errorOut);
++}
++
++static int appinstRun(int argc, const char **argv) {
++    if (argc != 2 && argc != 3) {
++        fprintf(stderr, "usage: unixnu-appinst [BUNDLE_ID] FILE.ipa\n");
++        return 2;
++    }
++    NSString *bundleID = (argc == 3) ? @(argv[1]) : nil;
++    NSString *srcPath  = @(argv[argc - 1]);
++    NSFileManager *files = NSFileManager.defaultManager;
++    BOOL isDir = NO;
++    if (![files fileExistsAtPath:srcPath isDirectory:&isDir] || isDir) {
++        fprintf(stderr, "Install failed: file not found: %s\n", srcPath.UTF8String);
++        return 4;
++    }
++
++    // Stage in a world-traversable 0755 dir with 0644 file permissions so installcoordinationd
++    // and installd (UID 33 / _installd) can always read the copy while leaving the caller's IPA untouched.
++    NSString *stagingRoot = @(APPINST_STAGING_ROOT);
++    NSString *directory = [stagingRoot stringByAppendingPathComponent:
++                           [NSString stringWithFormat:@"unixnu-appinst-%@", NSUUID.UUID.UUIDString]];
++    NSError *error = nil;
++    if (![files createDirectoryAtPath:directory withIntermediateDirectories:YES
++                           attributes:@{NSFilePosixPermissions: @0755} error:&error]) {
++        fprintf(stderr, "Install failed: %s\n", error.description.UTF8String);
++        return 4;
++    }
++    (void)chmod(directory.fileSystemRepresentation, 0755);
++
++    NSString *copyPath = [directory stringByAppendingPathComponent:@"install.ipa"];
++    BOOL installed = NO;
++    NSString *installedID = nil;
++    @try {
++        if (![files copyItemAtPath:srcPath toPath:copyPath error:&error]) {
++            fprintf(stderr, "Install failed: %s\n", error.description.UTF8String);
++            return 4;
++        }
++        (void)chmod(copyPath.fileSystemRepresentation, 0644);
++        NSURL *copyURL = [NSURL fileURLWithPath:copyPath];
++
++        BOOL usedIX = installViaInstallCoordination(copyURL, bundleID, &installedID, &error);
++        if (usedIX) {
++            installed = (error == nil);
++        } else {
++            installed = installViaLegacyWorkspace(copyURL, bundleID, &error);
++        }
++        if (installed) {
++            if (installedID.length) {
++                printf("Installed: %s\n", installedID.UTF8String);
++            } else if (bundleID.length) {
++                printf("Installed: %s\n", bundleID.UTF8String);
++            } else {
++                printf("Installed: %s\n", srcPath.lastPathComponent.UTF8String);
++            }
++        } else {
++            fprintf(stderr, "Install failed: %s\n", error ? error.description.UTF8String : "unknown error");
++        }
++    } @catch (NSException *exception) {
++        fprintf(stderr, "Install exception: %s: %s\n",
++                exception.name.UTF8String ?: "NSException",
++                exception.reason.UTF8String ?: "unknown");
++        installed = NO;
++    } @finally {
++        [files removeItemAtPath:directory error:NULL];
++    }
++    return installed ? 0 : 1;
++}
++
++#ifndef APPINST_HOST_TEST
++int main(int argc, const char **argv) {
++    @autoreleasepool {
++        return appinstRun(argc, argv);
+     }
+ }
++#endif
+diff --git a/scripts/appsync/build.py b/scripts/appsync/build.py
+index 3164733..4babd8a 100644
+--- a/scripts/appsync/build.py
++++ b/scripts/appsync/build.py
+@@ -29,6 +29,24 @@ PINS = {
+     SPRINGBOARD + '/SpringBoard': ('coreservices/SpringBoard.app/SpringBoard', '85dfb1b386ee009dfc0b7eb914c66aa7646d062254d18881a99647b55d7ffaee'),
+ }
+ MACHO = (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf')
++APPINST_ENTITLEMENTS = {
++    'application-identifier': 'org.unixnu.appinst',
++    'platform-application': True,
++    'com.apple.private.security.no-sandbox': True,
++    'com.apple.private.InstallCoordination.allowed': True,
++    'com.apple.private.mobileinstall.allowedSPI': [
++        'Install',
++        'InstallForLaunchServices',
++        'InstallForInstallCoordination',
++        'Uninstall',
++        'Lookup',
++    ],
++    'com.apple.usermanagerd.persona.fetch': True,
++    'com.apple.security.exception.mach-lookup.global-name': [
++        'com.apple.mobile.installd',
++        'com.apple.installcoordinationd',
++    ],
++}
+ 
+ 
+ def run(*args, capture=False):
+@@ -63,6 +81,22 @@ def sign(path, identifier=None, entitlement_file=None):
+     run('codesign', '--verify', '--strict', path)
+ 
+ 
++def build_appinst(output_bin, work, flags=None):
++    if flags is None:
++        sdk = run('xcrun', '--sdk', 'iphoneos', '--show-sdk-path', capture=True).stdout.strip()
++        flags = ['-target', 'arm64e-apple-ios27.0', '-isysroot', sdk, '-fobjc-arc', '-O2',
++                 '-Wall', '-Wextra', '-Werror', '-framework', 'Foundation']
++    output_bin.parent.mkdir(parents=True, exist_ok=True)
++    run('xcrun', 'clang', *flags, ROOT / 'appinst.m', '-o', output_bin)
++    output_bin.chmod(0o755)
++    entitlement_file = work / 'appinst-entitlements.plist'
++    entitlement_file.write_bytes(plistlib.dumps(APPINST_ENTITLEMENTS))
++    sign(output_bin, 'org.unixnu.appinst', entitlement_file)
++    if entitlements(output_bin) != APPINST_ENTITLEMENTS:
++        raise ValueError('unixnu-appinst entitlements mismatch after codesign')
++    return dict(details(output_bin), sha256=sha(output_bin))
++
++
+ def build(os_root, output):
+     output.mkdir(parents=True, exist_ok=True)
+     (output / 'report.json').unlink(missing_ok=True)
+@@ -85,13 +119,7 @@ def build(os_root, output):
+         signing = signer.build(work / 'lib' / signer.LIBRARY)
+         sign(work / 'lib' / signer.LIBRARY, 'org.unixnu.ldid')
+         shutil.copytree(Path(signing['cache']) / 'licenses', work / 'libexec/appsync-licenses')
+-        run('xcrun', 'clang', *flags, ROOT / 'appinst.m', '-o', work / 'libexec/unixnu-appinst')
+-        entitlement_file = work / 'appinst-entitlements.plist'
+-        entitlement_file.write_bytes(plistlib.dumps({
+-            'application-identifier': 'org.unixnu.appinst', 'platform-application': True,
+-            'com.apple.private.mobileinstall.allowedSPI': ['Install', 'InstallForLaunchServices'],
+-            'com.apple.security.exception.mach-lookup.global-name': ['com.apple.mobile.installd']}))
+-        sign(work / 'libexec/unixnu-appinst', 'org.unixnu.appinst', entitlement_file)
++        build_appinst(work / 'libexec/unixnu-appinst', work, flags)
+         # Sign complete bundles so Info.plist and resource envelopes remain
+         # consistent when the copies appear at their original system paths.
+         for source, dest in ((HELPER, 'helper'), (SPRINGBOARD, SPRINGBOARD_COPY)):
+@@ -139,7 +167,18 @@ def build(os_root, output):
+ 
+ if __name__ == '__main__':
+     parser = argparse.ArgumentParser(description=__doc__)
+-    parser.add_argument('--os-root', type=Path, required=True)
++    parser.add_argument('--os-root', type=Path)
+     parser.add_argument('--output', type=Path, required=True)
++    parser.add_argument('--appinst-only', action='store_true',
++                        help='Build and sign only libexec/unixnu-appinst into --output (no OS mount required)')
+     args = parser.parse_args()
+-    build(args.os_root.resolve(), args.output.resolve())
++    if args.appinst_only:
++        out_dir = args.output.resolve()
++        out_dir.mkdir(parents=True, exist_ok=True)
++        with tempfile.TemporaryDirectory(prefix='appinst-') as td:
++            info = build_appinst(out_dir / 'unixnu-appinst', Path(td))
++        print(f"Built unixnu-appinst: cdhash={info['cdhash']} sha256={info['sha256']} -> {out_dir / 'unixnu-appinst'}")
++    else:
++        if not args.os_root:
++            parser.error('--os-root is required unless --appinst-only is set')
++        build(args.os_root.resolve(), args.output.resolve())
+diff --git a/scripts/build-adreno-metal-bridge.py b/scripts/build-adreno-metal-bridge.py
+index 748273c..3110e6f 100644
+--- a/scripts/build-adreno-metal-bridge.py
++++ b/scripts/build-adreno-metal-bridge.py
+@@ -51,6 +51,7 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
+     '0098-adreno-sandbox-metal-cache.patch',
+     '0099-runtime-depth-stencil-attachment-read.patch',
+     '0100-air-optional-mtlb-extended-header.patch',
++    '0101-runtime-surface-lock-waits-and-write-access.patch',
+ ]]
+ 
+ 
+diff --git a/scripts/data/adreno-compiler-inputs.json b/scripts/data/adreno-compiler-inputs.json
+index cb8951b..d927c81 100644
+--- a/scripts/data/adreno-compiler-inputs.json
++++ b/scripts/data/adreno-compiler-inputs.json
+@@ -81,7 +81,13 @@
+     "patches/mesa/turnip-m49-r21-and-abi-fixes.patch",
+     "patches/mesa/mesa-darwin-os-misc-sysctl.patch",
+     "patches/mesa/turnip-darwin-fence-watcher-qos.patch",
+-    "patches/mesa/ir3-no-salu-unfusing-loop-fmad.patch"
++    "patches/mesa/ir3-no-salu-unfusing-loop-fmad.patch",
++    "patches/mesa/turnip-no-disk-cache-echo-on-load.patch",
++    "patches/mesa/turnip-darwin-lazy-pipeline-cache.patch",
++    "patches/mesa/turnip-autotune-gmem-small-msaa-transient.patch",
++    "patches/mesa/turnip-a8xx-cull-disjoint-render-area-tiles.patch",
++    "patches/mesa/turnip-darwin-bo-cache-va-and-unlocked-evict.patch",
++    "patches/mesa/turnip-darwin-surface-lock-waits.patch"
+   ],
+   "integer_fma_reference": {
+     "repository": "https://github.com/ucb-bar/berkeley-softfloat-3",
+diff --git a/scripts/unixnu/devicetree.py b/scripts/unixnu/devicetree.py
+index 398af9b..0a12d8b 100644
+--- a/scripts/unixnu/devicetree.py
++++ b/scripts/unixnu/devicetree.py
+@@ -409,9 +409,19 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
+     if len(set(names)) != len(names):
+         raise Error('Exported ADT hardware names must be unique')
+     base, size = arm_io_window(hardware)
+-    children.append(node('arm-io', [('device_type', b'arm-io\0'), ('#address-cells', struct.pack('<I', 2)),
+-                         ('#size-cells', struct.pack('<I', 2)), ('ranges', struct.pack('<QQQ', 0, base, size))],
+-                         [node(name, hardware_properties(entry, handles, base)) for name, entry in zip(names, hardware)]))
++    arm_io_props = [('device_type', b'arm-io\0'), ('#address-cells', struct.pack('<I', 2)),
++                    ('#size-cells', struct.pack('<I', 2)), ('ranges', struct.pack('<QQQ', 0, base, size))]
++    arm_io_table = platform.get('arm-io', {})
++    arm_io_props += typed_properties({kind: value for kind, value in arm_io_table.items() if kind in PROPERTY_TYPES})
++    arm_io_extra_names = [child for child in arm_io_table if child not in PROPERTY_TYPES]
++    for child in arm_io_extra_names:
++        if not isinstance(arm_io_table[child], dict):
++            raise Error(f'ADT node arm-io: {child} is neither a property type nor a child node')
++        if child in names:
++            raise Error(f'ADT node arm-io: configured child {child} collides with FDT hardware node')
++    arm_io_extra = [platform_node(child, arm_io_table[child]) for child in arm_io_extra_names]
++    children.append(node('arm-io', arm_io_props,
++                         [node(name, hardware_properties(entry, handles, base)) for name, entry in zip(names, hardware)] + arm_io_extra))
+     for name in ('defaults', 'options', 'product', 'buttons'):
+         if name in platform or name in ('defaults', 'options', 'product'):
+             children.append(platform_node(name, platform.get(name, {})))
+diff --git a/tests/macos/test_software_aes_selectors.py b/tests/macos/test_software_aes_selectors.py
+index 7f671fd..1065c43 100644
+--- a/tests/macos/test_software_aes_selectors.py
++++ b/tests/macos/test_software_aes_selectors.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Host ASan+UBSan tests for SoftwareAES 0x899/0x8a4 key derivation and telemetry."""
++"""Host ASan+UBSan tests for SoftwareAES UID1 selectors (0x899..0x8a4), ECB ops 2/3, and telemetry."""
+ from pathlib import Path
+ import hashlib
+ import subprocess
+@@ -126,10 +126,24 @@ public:
+     'IOKit/IOLib.h': r'''#pragma once
+ #include <cstdlib>
+ #include <cstdint>
++#include <cstdarg>
++#include <cstdio>
++#include <string>
++#include <vector>
+ 
+ inline void *IOMalloc(size_t n) { return std::malloc(n); }
+ inline void IOFree(void *p, size_t) { std::free(p); }
+ inline uint64_t mach_absolute_time() { static uint64_t t = 100; t += 25; return t; }
++extern std::vector<std::string> gIOLogLines;
++inline void IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++inline void IOLog(const char *fmt, ...) {
++  char buf[256];
++  va_list ap;
++  va_start(ap, fmt);
++  std::vsnprintf(buf, sizeof(buf), fmt, ap);
++  va_end(ap);
++  gIOLogLines.emplace_back(buf);
++}
+ ''',
+     'IOKit/IODeviceTreeSupport.h': r'''#pragma once
+ #include <IOKit/IOService.h>
+@@ -192,6 +206,7 @@ HARNESS_MAIN = r'''
+ 
+ #include "NativeAES.cpp"
+ 
++std::vector<std::string> gIOLogLines;
+ size_t gCcClearLastLen = 0;
+ size_t gCcClearKeyDataCount = 0;
+ static_assert(sizeof(IOAESKeyData) == 40, "IOAESKeyData size matches cc_clear probe");
+@@ -292,96 +307,165 @@ int main() {
+   IOService dummyProvider;
+   assert(provider->start(&dummyProvider));
+   assert(native_aes_kat_status == 1);
++  assert(native_aes_interface_status == 1);
+   assert(native_aes_registered == 1);
++  assert(native_aes_completed == 3);
++  assert(native_aes_unsupported_key == 1);
+   assert(native_aes_last_unsupported_selector == 0);
+   assert(provider->softwareKeysOnly);
++  // KAT deliberate refusal (2001) before registration must NOT emit IOLog noise.
++  assert(gIOLogLines.empty());
++
++  struct SelectorSpec {
++    uint32_t selector;
++    const char *label;
++    bool isNonce;
++  };
++  const SelectorSpec kUidSelectors[] = {
++    { 0x899, "UniXNU software AES key 0x899", false },
++    { 0x89b, "UniXNU software AES key 0x89b", false },
++    { 0x89c, "UniXNU software AES key 0x89c", false },
++    { 0x89d, "UniXNU software AES key 0x89d", false },
++    { 0x8a0, "UniXNU software AES key 0x8a0", false },
++    { 0x8a3, "UniXNU software AES key 0x8a3", false },
++    { 0x8a4, "UniXNU software AES key 0x8a4", true  },
++  };
+ 
+   // Selector support matrix without unique-chip-id: derived selectors stay unsupported
+   assert(provider->isKeySupported(0));
+-  assert(!provider->isKeySupported(0x899));
+-  assert(!provider->isKeySupported(0x8a4));
++  for (const auto &spec : kUidSelectors) {
++    assert(!provider->isKeySupported(spec.selector));
++  }
+   assert(!provider->isKeySupported(0x8a1));
+   assert(!provider->isKeySupported(1000));
+   assert(!provider->isKeySupported(1001));
+   assert(!provider->isKeySupported(2000));
+   assert(!provider->isKeySupported(2001));
+ 
+-  // Valid non-zero chip ID enables 0x899/0x8a4 capability reporting and derivation
++  // Valid non-zero chip ID enables all 7 UID1 selectors while keeping GID1 (0x8a1) and raw HW keys refused
+   const uint64_t kChip = 0x1122334455667788ULL;
+   setChipU64(kChip);
+-  assert(provider->isKeySupported(0x899));
+-  assert(provider->isKeySupported(0x8a4));
++  for (const auto &spec : kUidSelectors) {
++    assert(provider->isKeySupported(spec.selector));
++  }
+   assert(!provider->isKeySupported(0x8a1));
+-  std::vector<uint8_t> plain(4160), cipher899(4160), roundtrip(4160), cipher8a4(4160);
++  assert(!provider->isKeySupported(1000));
++  assert(!provider->isKeySupported(1001));
++  assert(!provider->isKeySupported(2000));
++  assert(!provider->isKeySupported(2001));
++
++  std::vector<uint8_t> plain(4160), roundtrip(4160);
+   for (size_t i = 0; i < plain.size(); ++i) plain[i] = static_cast<uint8_t>((i * 37 + 11) & 0xff);
+ 
+   IOAESIV iv = {}, ivOrig = {};
+   for (unsigned i = 0; i < 16; ++i) ivOrig.bytes[i] = static_cast<unsigned char>(0xa0 + i);
+-  iv = ivOrig;
+ 
+-  IOAESKeyData key899 = {};
+-  key899.bits = 128;
+-  key899.selector = 0x899;
+-  uint32_t before899 = native_aes_fairplay_key_uses;
+-  assert(provider->performAES(plain.data(), cipher899.data(), kernel_task, plain.size(),
+-                              &iv, IOAESEncrypt, &key899, nullptr, nullptr) == kIOReturnSuccess);
+-  assert(native_aes_fairplay_key_uses == before899 + 1);
+-  assert(std::memcmp(iv.bytes, cipher899.data() + plain.size() - 16, 16) == 0);
+-
+-  // Verify exact expected key formula: SHA256("UniXNU software AES key 0x899\0" || le64(chip))[0:16]
+-  unsigned char expectedDigest899[32];
+-  {
+-    CC_SHA256_CTX cctx;
+-    CC_SHA256_Init(&cctx);
+-    const char label899[] = "UniXNU software AES key 0x899";
+-    CC_SHA256_Update(&cctx, label899, sizeof(label899));
+-    CC_SHA256_Update(&cctx, &kChip, sizeof(kChip));
+-    CC_SHA256_Final(expectedDigest899, &cctx);
++  // Verify exact SHA-256 key formula, CBC roundtrip, counters, and pairwise domain separation for all 7 UID1 selectors
++  std::vector<std::vector<uint8_t>> ciphers;
++  for (const auto &spec : kUidSelectors) {
++    IOAESKeyData k = {};
++    k.bits = 128;
++    k.selector = spec.selector;
++    std::vector<uint8_t> cipher(plain.size());
++    iv = ivOrig;
++    const uint32_t beforeFp = native_aes_fairplay_key_uses;
++    const uint32_t beforeNonce = native_aes_nonce_key_uses;
++    assert(provider->performAES(plain.data(), cipher.data(), kernel_task, plain.size(),
++                                &iv, IOAESEncrypt, &k, nullptr, nullptr) == kIOReturnSuccess);
++    if (spec.isNonce) {
++      assert(native_aes_nonce_key_uses == beforeNonce + 1);
++      assert(native_aes_fairplay_key_uses == beforeFp);
++    } else {
++      assert(native_aes_fairplay_key_uses == beforeFp + 1);
++      assert(native_aes_nonce_key_uses == beforeNonce);
++    }
++    assert(std::memcmp(iv.bytes, cipher.data() + plain.size() - 16, 16) == 0);
++
++    // Exact key formula: SHA256("<label>\0" || le64(chip))[0:16]
++    unsigned char expectedDigest[32];
++    {
++      CC_SHA256_CTX cctx;
++      CC_SHA256_Init(&cctx);
++      CC_SHA256_Update(&cctx, spec.label, static_cast<CC_LONG>(std::strlen(spec.label) + 1));
++      CC_SHA256_Update(&cctx, &kChip, sizeof(kChip));
++      CC_SHA256_Final(expectedDigest, &cctx);
++    }
++    std::vector<uint8_t> refCipher(plain.size());
++    size_t moved = 0;
++    assert(CCCrypt(kCCEncrypt, kCCAlgorithmAES, 0, expectedDigest, 16, ivOrig.bytes,
++                   plain.data(), plain.size(), refCipher.data(), refCipher.size(), &moved) == kCCSuccess);
++    assert(cipher == refCipher);
++
++    // CBC decrypt roundtrip
++    iv = ivOrig;
++    std::fill(roundtrip.begin(), roundtrip.end(), 0);
++    assert(provider->performAES(cipher.data(), roundtrip.data(), kernel_task, plain.size(),
++                                &iv, IOAESDecrypt, &k, nullptr, nullptr) == kIOReturnSuccess);
++    assert(roundtrip == plain);
++
++    // Pairwise domain separation across all 7 selectors
++    for (const auto &prev : ciphers) {
++      assert(cipher != prev);
++    }
++    ciphers.push_back(std::move(cipher));
+   }
+-  std::vector<uint8_t> refCipher899(plain.size());
+-  size_t moved = 0;
+-  assert(CCCrypt(kCCEncrypt, kCCAlgorithmAES, 0, expectedDigest899, 16, ivOrig.bytes,
+-                 plain.data(), plain.size(), refCipher899.data(), refCipher899.size(), &moved) == kCCSuccess);
+-  assert(cipher899 == refCipher899);
+ 
+-  // Decrypt roundtrip with 0x899
+-  iv = ivOrig;
+-  assert(provider->performAES(cipher899.data(), roundtrip.data(), kernel_task, plain.size(),
+-                              &iv, IOAESDecrypt, &key899, nullptr, nullptr) == kIOReturnSuccess);
+-  assert(roundtrip == plain);
+-  assert(native_aes_fairplay_key_uses == before899 + 2);
+-
+-  // Verify 0x8a4 regression compatibility & domain separation against 0x899
+-  IOAESKeyData key8a4 = {};
+-  key8a4.bits = 128;
+-  key8a4.selector = 0x8a4;
+-  iv = ivOrig;
+-  uint32_t before8a4 = native_aes_nonce_key_uses;
+-  assert(provider->performAES(plain.data(), cipher8a4.data(), kernel_task, plain.size(),
+-                              &iv, IOAESEncrypt, &key8a4, nullptr, nullptr) == kIOReturnSuccess);
+-  assert(native_aes_nonce_key_uses == before8a4 + 1);
+-  assert(cipher8a4 != cipher899);
+-
+-  unsigned char expectedDigest8a4[32];
++  // Verify AES-ECB operations 2 (encrypt) and 3 (decrypt) as used by FairPlayIOKit::getEncryptedSeedSegment
+   {
+-    CC_SHA256_CTX cctx;
+-    CC_SHA256_Init(&cctx);
+-    const char label8a4[] = "UniXNU software AES key 0x8a4";
+-    CC_SHA256_Update(&cctx, label8a4, sizeof(label8a4));
+-    CC_SHA256_Update(&cctx, &kChip, sizeof(kChip));
+-    CC_SHA256_Final(expectedDigest8a4, &cctx);
++    // 1) Raw key (selector=0) ECB with iv == nullptr and multi-block NIST data
++    IOAESKeyData rawKey = {128, {0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,
++                                 0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c}, 0};
++    std::vector<uint8_t> ecbOut(64), ecbDec(64), refEcb(64);
++    assert(provider->performAES(plain.data(), ecbOut.data(), kernel_task, 64,
++                                nullptr, static_cast<IOAESOperation>(2), &rawKey, nullptr, nullptr) == kIOReturnSuccess);
++    size_t moved = 0;
++    assert(CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode, rawKey.bytes, 16, nullptr,
++                   plain.data(), 64, refEcb.data(), refEcb.size(), &moved) == kCCSuccess);
++    assert(ecbOut == refEcb);
++    assert(provider->performAES(ecbOut.data(), ecbDec.data(), kernel_task, 64,
++                                nullptr, static_cast<IOAESOperation>(3), &rawKey, nullptr, nullptr) == kIOReturnSuccess);
++    assert(std::memcmp(ecbDec.data(), plain.data(), 64) == 0);
++
++    // 2) Selector 0x89d ECB encrypt/decrypt (op=2 / op=3) with non-null IV left untouched
++    IOAESKeyData key89d = {};
++    key89d.bits = 128;
++    key89d.selector = 0x89d;
++    iv = ivOrig;
++    assert(provider->performAES(plain.data(), ecbOut.data(), kernel_task, 64,
++                                &iv, static_cast<IOAESOperation>(2), &key89d, nullptr, nullptr) == kIOReturnSuccess);
++    assert(std::memcmp(iv.bytes, ivOrig.bytes, 16) == 0); // ECB must not mutate IV
++    unsigned char digest89d[32];
++    {
++      CC_SHA256_CTX cctx;
++      CC_SHA256_Init(&cctx);
++      const char lbl[] = "UniXNU software AES key 0x89d";
++      CC_SHA256_Update(&cctx, lbl, sizeof(lbl));
++      CC_SHA256_Update(&cctx, &kChip, sizeof(kChip));
++      CC_SHA256_Final(digest89d, &cctx);
++    }
++    assert(CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode, digest89d, 16, nullptr,
++                   plain.data(), 64, refEcb.data(), refEcb.size(), &moved) == kCCSuccess);
++    assert(ecbOut == refEcb);
++    assert(provider->performAES(ecbOut.data(), ecbDec.data(), kernel_task, 64,
++                                &iv, static_cast<IOAESOperation>(3), &key89d, nullptr, nullptr) == kIOReturnSuccess);
++    assert(std::memcmp(ecbDec.data(), plain.data(), 64) == 0);
++    assert(std::memcmp(iv.bytes, ivOrig.bytes, 16) == 0);
++
++    // 3) CBC with iv == nullptr must still return kIOReturnBadArgument
++    assert(provider->performAES(plain.data(), ecbOut.data(), kernel_task, 64,
++                                nullptr, IOAESEncrypt, &rawKey, nullptr, nullptr) == kIOReturnBadArgument);
+   }
+-  std::vector<uint8_t> refCipher8a4(plain.size());
+-  assert(CCCrypt(kCCEncrypt, kCCAlgorithmAES, 0, expectedDigest8a4, 16, ivOrig.bytes,
+-                 plain.data(), plain.size(), refCipher8a4.data(), refCipher8a4.size(), &moved) == kCCSuccess);
+-  assert(cipher8a4 == refCipher8a4);
+ 
+-  // Review Focus #1: zero or short or missing unique-chip-id must refuse 0x899 and report unsupported
++  // Review Focus #1: zero or short or missing unique-chip-id must refuse derived selectors and report unsupported
+   std::vector<uint8_t> untouched(64, 0x5a);
+   const std::vector<uint8_t> sentinel(64, 0x5a);
++  IOAESKeyData key899 = {};
++  key899.bits = 128;
++  key899.selector = 0x899;
+   setChipU64(0);
+-  assert(!provider->isKeySupported(0x899));
+-  assert(!provider->isKeySupported(0x8a4));
++  for (const auto &spec : kUidSelectors) {
++    assert(!provider->isKeySupported(spec.selector));
++  }
+   uint32_t unsupBefore = native_aes_unsupported_key;
+   native_aes_last_unsupported_selector = 0;
+   iv = ivOrig;
+@@ -393,6 +477,7 @@ int main() {
+ 
+   gChipIdBytes.assign(4, 0x11); // < 8 bytes
+   assert(!provider->isKeySupported(0x899));
++  assert(!provider->isKeySupported(0x89d));
+   assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 64,
+                               &iv, IOAESEncrypt, &key899, nullptr, nullptr) == kIOReturnUnsupported);
+   assert(native_aes_unsupported_key == unsupBefore + 2);
+@@ -405,28 +490,41 @@ int main() {
+   assert(native_aes_unsupported_key == unsupBefore + 3);
+   assert(native_aes_last_unsupported_selector == 0x899);
+ 
+-  // Early-return error path after deriving 0x899 must still scrub derived key on stack
++  // Early-return error path after deriving 0x89d must still scrub derived key on stack
+   setChipU64(kChip);
++  IOAESKeyData key89d = {};
++  key89d.bits = 128;
++  key89d.selector = 0x89d;
+   auto *inDesc = IOMemoryDescriptor::withAddressRange(reinterpret_cast<mach_vm_address_t>(plain.data()), 64, kIODirectionOut, kernel_task);
+   auto *outDesc = IOMemoryDescriptor::withAddressRange(reinterpret_cast<mach_vm_address_t>(untouched.data()), 64, kIODirectionIn, kernel_task);
+   size_t clearsBefore = gCcClearKeyDataCount;
+-  assert(provider->performAES(inDesc, outDesc, 64, &iv, IOAESEncrypt, &key899, 128, 0, nullptr, nullptr) == kIOReturnBadArgument);
++  assert(provider->performAES(inDesc, outDesc, 64, &iv, IOAESEncrypt, &key89d, 128, 0, nullptr, nullptr) == kIOReturnBadArgument);
+   assert(gCcClearKeyDataCount > clearsBefore);
+   inDesc->release();
+   outDesc->release();
+ 
+-  // Review Focus #2: 0x899 with non-128-bit length (bits = 256) must fail with kIOReturnUnsupported
+-  setChipU64(kChip);
+-  IOAESKeyData wide899 = {};
+-  wide899.bits = 256;
+-  wide899.selector = 0x899;
++  // Review Focus #2: derived selector with non-128-bit length (bits = 256) must fail with kIOReturnUnsupported
++  IOAESKeyData wide89d = {};
++  wide89d.bits = 256;
++  wide89d.selector = 0x89d;
+   native_aes_last_unsupported_selector = 0;
+   assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 64,
+-                              &iv, IOAESEncrypt, &wide899, nullptr, nullptr) == kIOReturnUnsupported);
+-  assert(native_aes_last_unsupported_selector == 0x899);
++                              &iv, IOAESEncrypt, &wide89d, nullptr, nullptr) == kIOReturnUnsupported);
++  assert(native_aes_last_unsupported_selector == 0x89d);
+   assert(untouched == sentinel);
+ 
+-  // GID1 (0x8a1 = 2209) and raw UID (2000) must stay rejected and record selector
++  // Unsupported operation (op=4 CTR) with valid selector 0x89d must fail without incrementing fairplay uses
++  gIOLogLines.clear();
++  uint32_t fpBeforeOp4 = native_aes_fairplay_key_uses;
++  native_aes_last_unsupported_selector = 0;
++  assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 64,
++                              &iv, static_cast<IOAESOperation>(4), &key89d, nullptr, nullptr) == kIOReturnUnsupported);
++  assert(native_aes_fairplay_key_uses == fpBeforeOp4);
++  assert(native_aes_last_unsupported_selector == 0x89d);
++  assert(gIOLogLines.size() == 1);
++  assert(gIOLogLines[0].find("selector=0x89d op=4 bits=128") != std::string::npos);
++
++  // GID1 (0x8a1 = 2209) and raw UID (2000) must stay rejected and emit IOLog exactly once per (selector, op, bits)
+   IOAESKeyData gidKey = {};
+   gidKey.bits = 128;
+   gidKey.selector = 0x8a1;
+@@ -434,15 +532,30 @@ int main() {
+                               &iv, IOAESEncrypt, &gidKey, nullptr, nullptr) == kIOReturnUnsupported);
+   assert(native_aes_last_unsupported_selector == 0x8a1);
+   assert(untouched == sentinel);
++  assert(gIOLogLines.size() == 2);
++  assert(gIOLogLines[1].find("selector=0x8a1 op=0 bits=128") != std::string::npos);
++
++  // Repeat exact same (0x8a1, op=0, bits=128) -> must NOT emit duplicate IOLog line
++  assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 64,
++                              &iv, IOAESEncrypt, &gidKey, nullptr, nullptr) == kIOReturnUnsupported);
++  assert(gIOLogLines.size() == 2);
++
++  // Different op (0x8a1, op=3 ECB) -> logs once for the new tuple
++  assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 64,
++                              &iv, static_cast<IOAESOperation>(3), &gidKey, nullptr, nullptr) == kIOReturnUnsupported);
++  assert(gIOLogLines.size() == 3);
++  assert(gIOLogLines[2].find("selector=0x8a1 op=3 bits=128") != std::string::npos);
+ 
+   gidKey.selector = 2000;
+   assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 64,
+                               &iv, IOAESEncrypt, &gidKey, nullptr, nullptr) == kIOReturnUnsupported);
+   assert(native_aes_last_unsupported_selector == 2000);
+   assert(untouched == sentinel);
++  assert(gIOLogLines.size() == 4);
++  assert(gIOLogLines[3].find("selector=0x7d0 op=0 bits=128") != std::string::npos);
+ 
+   provider->release();
+-  std::puts("PASS: SoftwareAES 0x899/0x8a4 selectors and unsupported telemetry");
++  std::puts("PASS: SoftwareAES UID1 selectors (0x899..0x8a4), ECB ops 2/3, and once-per-selector telemetry");
+   return 0;
+ }
+ '''
+@@ -473,7 +586,7 @@ class SoftwareAesSelectorTests(unittest.TestCase):
+             self.assertEqual(build.returncode, 0, f'compile failed:\n{build.stderr}')
+             run = subprocess.run([str(exe)], capture_output=True, text=True)
+             self.assertEqual(run.returncode, 0, f'run failed:\n{run.stdout}\n{run.stderr}')
+-            self.assertIn('PASS: SoftwareAES 0x899/0x8a4 selectors', run.stdout)
++            self.assertIn('PASS: SoftwareAES UID1 selectors', run.stdout)
+ 
+ 
+ if __name__ == '__main__':
+diff --git a/patches/mesa/turnip-a8xx-cull-disjoint-render-area-tiles.patch b/patches/mesa/turnip-a8xx-cull-disjoint-render-area-tiles.patch
+new file mode 100644
+index 0000000..f0de84e
+--- /dev/null
++++ b/patches/mesa/turnip-a8xx-cull-disjoint-render-area-tiles.patch
+@@ -0,0 +1,192 @@
++diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
++index bd3833f..da121d8 100644
++--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
+++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
++@@ -3212,6 +3212,7 @@ tu_renderpass_begin(struct tu_cmd_buffer *cmd)
++                  MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE);
++    }
++ 
+++   cmd->state.rp.has_conditional_rendering |= cmd->state.predication_active;
++    cmd->state.fdm_enabled = cmd->state.pass->has_fdm;
++ 
++    cmd->state.fdm_subsampled = false;
++@@ -4006,6 +4007,55 @@ tu_emit_subsampled(struct tu_cmd_buffer *cmd,
++    free(dst);
++ }
++ 
+++template <chip CHIP>
+++static bool
+++tu_can_cull_render_area_tiles(struct tu_cmd_buffer *cmd, bool has_fdm)
+++{
+++   const auto &state = cmd->state;
+++   const auto &rp = state.rp;
+++   const auto &pass = *state.pass;
+++   const auto &fb = *state.framebuffer;
+++   const auto &area = state.render_areas[0];
+++
+++   /* A standalone secondary may be recorded before its caller's query or
+++    * conditional rendering state is known.
+++    */
+++   if (CHIP != A8XX || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+++       has_fdm || pass.has_fdm || state.fdm_subsampled ||
+++       state.per_layer_render_area || pass.num_views ||
+++       pass.subpass_count != 1 || fb.layers != 1 ||
+++       rp.has_suspend_resume || rp.xfb_used || rp.has_tess ||
+++       rp.has_queries || state.active_queries ||
+++       rp.has_conditional_rendering || state.predication_active)
+++      return false;
+++
+++   if (!area.extent.width || !area.extent.height ||
+++       area.offset.x < 0 || area.offset.y < 0 ||
+++       fb.width > MAX_VIEWPORT_SIZE || fb.height > MAX_VIEWPORT_SIZE ||
+++       uint64_t(area.offset.x) + area.extent.width > fb.width ||
+++       uint64_t(area.offset.y) + area.extent.height > fb.height)
+++      return false;
+++
+++   const auto &subpass = pass.subpasses[0];
+++   if (subpass.samples != VK_SAMPLE_COUNT_1_BIT || subpass.custom_resolve ||
+++       subpass.unresolve_count ||
+++       subpass.depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED)
+++      return false;
+++
+++   for (uint32_t i = 0; i < pass.attachment_count; i++) {
+++      if (pass.attachments[i].samples != VK_SAMPLE_COUNT_1_BIT ||
+++          vk_format_is_depth_or_stencil(pass.attachments[i].format))
+++         return false;
+++   }
+++
+++   for (uint32_t i = 0; i < subpass.resolve_count; i++) {
+++      if (subpass.resolve_attachments[i].attachment != VK_ATTACHMENT_UNUSED)
+++         return false;
+++   }
+++
+++   return use_hw_binning(cmd);
+++}
+++
++ template <chip CHIP>
++ static void
++ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
++@@ -4041,6 +4091,8 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
++    if (has_fdm)
++       tiles = tu_calc_tile_config(cmd, vsc, fdm, fdm_offsets);
++ 
+++   const bool cull_disjoint_tiles = tu_can_cull_render_area_tiles<CHIP>(cmd, has_fdm);
+++
++    /* Create gmem stores now (at EndRenderPass time)) because they needed to
++     * know whether to allow their conditional execution, which was tied to a
++     * state that was known only at the end of the renderpass.  They will be
++@@ -4093,6 +4145,11 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
++                      continue;
++                } else {
++                   tu_calc_bin_visibility(cmd, tile, fdm_offsets);
+++                  /* Rendering must stay within renderArea. Skip only
+++                   * tile replay after the pass-wide binning commands.
+++                   */
+++                  if (cull_disjoint_tiles && !tile->visible_views)
+++                     continue;
++                   tu_identity_frag_area(cmd, tile);
++                }
++ 
++@@ -6974,6 +7031,9 @@ tu_render_pass_state_merge(struct tu_render_pass_state *dst,
++ {
++    dst->xfb_used |= src->xfb_used;
++    dst->has_tess |= src->has_tess;
+++   dst->has_queries |= src->has_queries;
+++   dst->has_conditional_rendering |= src->has_conditional_rendering;
+++   dst->has_suspend_resume |= src->has_suspend_resume;
++    dst->has_prim_generated_query_in_rp |= src->has_prim_generated_query_in_rp;
++    dst->has_vtx_stats_query_in_rp |= src->has_vtx_stats_query_in_rp;
++    dst->has_zpass_done_sample_count_write_in_rp |= src->has_zpass_done_sample_count_write_in_rp;
++@@ -8080,6 +8140,7 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
++    bool suspending = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT;
++    cmd->state.suspending = suspending;
++    cmd->state.resuming = resuming;
+++   cmd->state.rp.has_suspend_resume |= suspending || resuming;
++ 
++    if (!resuming && cmd->device->dbg_renderpass_stomp_cs) {
++       tu_cs_emit_call(&cmd->cs, cmd->device->dbg_renderpass_stomp_cs);
++@@ -11139,6 +11200,8 @@ tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
++    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++ 
++    cmd->state.predication_active = true;
+++   if (cmd->state.pass)
+++      cmd->state.rp.has_conditional_rendering = true;
++ 
++    struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
++ 
++diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
++index cef939a..89d1c0f 100644
++--- a/src/freedreno/vulkan/tu_cmd_buffer.h
+++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
++@@ -309,6 +309,9 @@ struct tu_render_pass_state
++ {
++    bool xfb_used;
++    bool has_tess;
+++   bool has_queries;
+++   bool has_conditional_rendering;
+++   bool has_suspend_resume;
++    bool has_prim_generated_query_in_rp;
++    bool has_vtx_stats_query_in_rp;
++    bool has_zpass_done_sample_count_write_in_rp;
++@@ -619,6 +622,7 @@ struct tu_cmd_state
++    bool xfb_query_running_before_rp;
++ 
++    bool occlusion_query_may_be_running;
+++   uint32_t active_queries;
++ 
++    bool trace_draws_enabled;
++    enum tu_pipeline_type trace_draws_pipeline_type;
++diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
++index 7c30e65..c3cdd4a 100644
++--- a/src/freedreno/vulkan/tu_query_pool.cc
+++++ b/src/freedreno/vulkan/tu_query_pool.cc
++@@ -1429,6 +1429,10 @@ tu_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer,
++    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
++    assert(query < pool->size);
++ 
+++   cmdbuf->state.active_queries++;
+++   if (cmdbuf->state.pass)
+++      cmdbuf->state.rp.has_queries = true;
+++
++    switch (pool->vk.query_type) {
++    case VK_QUERY_TYPE_OCCLUSION:
++       /* In freedreno, there is no implementation difference between
++@@ -2042,6 +2046,9 @@ tu_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer,
++    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
++    assert(query < pool->size);
++ 
+++   if (cmdbuf->state.active_queries)
+++      cmdbuf->state.active_queries--;
+++
++    switch (pool->vk.query_type) {
++    case VK_QUERY_TYPE_OCCLUSION:
++       emit_end_occlusion_query<CHIP>(cmdbuf, pool, query);
++@@ -2083,6 +2090,9 @@ tu_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
++    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
++ 
+++   if (cmd->state.pass)
+++      cmd->state.rp.has_queries = true;
+++
++    /* Inside a render pass, just write the timestamp multiple times so that
++     * the user gets the last one if we use GMEM. There isn't really much
++     * better we can do, and this seems to be what the blob does too.
++diff --git a/src/freedreno/vulkan/tu_tile_config.cc b/src/freedreno/vulkan/tu_tile_config.cc
++index 3000dee..091f9cf 100644
++--- a/src/freedreno/vulkan/tu_tile_config.cc
+++++ b/src/freedreno/vulkan/tu_tile_config.cc
++@@ -196,10 +196,10 @@ tu_calc_frag_area(struct tu_cmd_buffer *cmd,
++ static bool
++ rects_intersect(VkRect2D a, VkRect2D b)
++ {
++-   return a.offset.x < b.offset.x + (int32_t)b.extent.width &&
++-          b.offset.x < a.offset.x + (int32_t)a.extent.width &&
++-          a.offset.y < b.offset.y + (int32_t)b.extent.height &&
++-          b.offset.y < a.offset.y + (int32_t)a.extent.height;
+++   return a.offset.x < b.offset.x + static_cast<int64_t>(b.extent.width) &&
+++          b.offset.x < a.offset.x + static_cast<int64_t>(a.extent.width) &&
+++          a.offset.y < b.offset.y + static_cast<int64_t>(b.extent.height) &&
+++          b.offset.y < a.offset.y + static_cast<int64_t>(a.extent.height);
++ }
++ 
++ /* Use the render area(s) to figure out which views of the bin are visible.
+diff --git a/patches/mesa/turnip-autotune-gmem-small-msaa-transient.patch b/patches/mesa/turnip-autotune-gmem-small-msaa-transient.patch
+new file mode 100644
+index 0000000..1e2e481
+--- /dev/null
++++ b/patches/mesa/turnip-autotune-gmem-small-msaa-transient.patch
+@@ -0,0 +1,91 @@
++diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
++index 1beeb97..2028739 100644
++--- a/src/freedreno/vulkan/tu_autotune.cc
+++++ b/src/freedreno/vulkan/tu_autotune.cc
++@@ -827,8 +827,24 @@ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
++       *ptr++ = framebuffer->layers;
++ 
++       for (unsigned i = 0; i < pass->attachment_count; i++) {
+++         const struct tu_image_view *iview = cmd->state.attachments[i];
+++         const struct tu_image *img = iview->image;
+++         uint64_t att_key;
+++         if (!(img->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+++             img->mem && img->mem->lazy) {
+++            /* Lazy/transient attachments get a fresh VA when recreated across frames;
+++             * normalize by (format, width, height) with bit 63 set so recreated transient
+++             * attachments share one rp_history instead of cold-missing every frame. */
+++            att_key = (1ull << 63) |
+++                      ((uint64_t)(uint32_t)img->vk.format << 32) |
+++                      ((uint64_t)(img->vk.extent.width & 0xffffu) << 16) |
+++                      (uint64_t)(img->vk.extent.height & 0xffffu);
+++         } else {
+++            att_key = img->iova + iview->view.offset;
+++         }
+++
++          packed_att_properties props = {
++-            .iova = cmd->state.attachments[i]->image->iova + cmd->state.attachments[i]->view.offset,
+++            .iova = att_key,
++             .load = pass->attachments[i].load,
++             .store = pass->attachments[i].store,
++             .load_stencil = pass->attachments[i].load_stencil,
++@@ -1777,6 +1793,16 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
++    if (pass->has_fdm)
++       return render_mode::GMEM;
++ 
+++   /* A multisampled attachment that is not stored (resolved, as Metal's memoryless
+++    * multisample targets and MultisampleResolve store action are, or discarded MSAA
+++    * depth) keeps its samples in tile memory in GMEM instead of streaming every sample
+++    * to DRAM and reading them back to resolve in SYSMEM. */
+++   for (uint32_t i = 0; i < pass->attachment_count; i++) {
+++      const struct tu_render_pass_attachment *att = &pass->attachments[i];
+++      if (att->samples > 1 && !att->store && !att->store_stencil)
+++         return render_mode::GMEM;
+++   }
+++
++    /* M4.7 P0-3b: trivial single-color 1-sample non-DS LOAD+STORE pass with <= 1 draw
++     * always pays >= 2x full-surface bandwidth in GMEM vs <= 1x in SYSMEM. Return SYSMEM
++     * immediately without rp_key hashing or history lookup unless PREFER_GMEM/PREEMPT_OPTIMIZE. */
++@@ -1819,7 +1845,19 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
++     *
++     * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
++     */
+++   /* Let small passes (1..4 draws) enter bandwidth_algo when their static per-pixel bandwidth can
+++    * beat GMEM at 1x per-draw coverage (matching bandwidth_algo::get_optimal_mode()'s inequality),
+++    * e.g. CLEAR+draw, blended multi-draw, framebuffer-fetch, or unstored depth/stencil passes.
+++    * Single-draw unblended DONT_CARE->STORE overwrites and single-draw LOAD->STORE blends fail
+++    * this test and stay on SYSMEM with zero autotune query overhead. */
+++   const bool small_rp_may_prefer_gmem =
+++      rp_state->drawcall_count > 0 &&
+++      (static_cast<uint64_t>(pass->sysmem_bandwidth_per_pixel) +
+++       rp_state->drawcall_bandwidth_per_sample_sum) * 10 >
+++      static_cast<uint64_t>(pass->gmem_bandwidth_per_pixel) * 11 +
+++      rp_state->drawcall_bandwidth_per_sample_sum;
++    bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 &&
+++                          !small_rp_may_prefer_gmem &&
++                           (!latency_info || !latency_info->seen_latency_spike);
++ 
++    if (!enabled || simultaneous_use || ignore_small_rp)
++diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
++index 5527b29..bd3833f 100644
++--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
+++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
++@@ -9285,6 +9285,19 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
++    if (cmd->state.dirty & TU_CMD_DIRTY_FS)
++       tu_flush_dynamic_input_attachments(cmd);
++ 
+++   /* Account for Metal framebuffer fetch (input attachments reading colour
+++    * attachments) in SYSMEM bandwidth just like blending destination reads,
+++    * so autotune weighs glass/backdrop/vibrancy passes accurately. */
+++   {
+++      const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+++      if ((fs && fs->fs.dynamic_input_attachments_used) ||
+++          (fs && fs->variant && fs->variant->num_samp > 0 &&
+++           cmd->state.subpass && cmd->state.subpass->input_count)) {
+++         rp->drawcall_bandwidth_per_sample_sum +=
+++            cmd->state.bandwidth.color_bandwidth_per_sample;
+++      }
+++   }
+++
++    tu_emit_cache_flush_renderpass<CHIP>(cmd);
++ 
++   if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+diff --git a/patches/mesa/turnip-darwin-bo-cache-va-and-unlocked-evict.patch b/patches/mesa/turnip-darwin-bo-cache-va-and-unlocked-evict.patch
+new file mode 100644
+index 0000000..e7ee2a1
+--- /dev/null
++++ b/patches/mesa/turnip-darwin-bo-cache-va-and-unlocked-evict.patch
+@@ -0,0 +1,360 @@
++diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
++index 0ad2313..12558e3 100644
++--- a/src/freedreno/vulkan/tu_knl_darwin.cc
+++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
++@@ -152,12 +152,26 @@ struct darwin_retire_state {
++ static pthread_mutex_t darwin_stats_lock = PTHREAD_MUTEX_INITIALIZER;
++ static struct darwin_retire_state *darwin_stats_state;   /* protected by darwin_stats_lock */
++ 
+++static bool
+++darwin_is_render_server_proc(void)
+++{
+++   const char *name = getprogname();
+++   return name && (!strcmp(name, "WindowServer") || !strcmp(name, "backboardd"));
+++}
+++
+++static bool
+++darwin_is_shell_compositor_proc(void)
+++{
+++   const char *name = getprogname();
+++   return name && !strcmp(name, "SpringBoard");
+++}
+++
++ static uint64_t
++-darwin_env_mb_to_bytes(const char *name)
+++darwin_env_mb_to_bytes_default(const char *name, uint64_t default_mb)
++ {
++    const char *v = getenv(name);
++    if (!v || !*v)
++-      return 0;
+++      return default_mb << 20;
++    char *end = NULL;
++    unsigned long long mb = strtoull(v, &end, 10);
++    if (end == v || mb == 0 || mb > (UINT64_MAX >> 20))
++@@ -168,14 +182,18 @@ darwin_env_mb_to_bytes(const char *name)
++ static uint64_t
++ darwin_bo_cache_max_bo_bytes(void)
++ {
++-   static const uint64_t limit = darwin_env_mb_to_bytes("TU_DARWIN_BO_CACHE_MAX_BO_MB");
+++   static const uint64_t limit = darwin_env_mb_to_bytes_default(
+++      "TU_DARWIN_BO_CACHE_MAX_BO_MB",
+++      darwin_is_render_server_proc() ? 32u : (darwin_is_shell_compositor_proc() ? 24u : 8u));
++    return limit;
++ }
++ 
++ static uint64_t
++ darwin_bo_cache_max_bytes(void)
++ {
++-   static const uint64_t limit = darwin_env_mb_to_bytes("TU_DARWIN_BO_CACHE_MAX_MB");
+++   static const uint64_t limit = darwin_env_mb_to_bytes_default(
+++      "TU_DARWIN_BO_CACHE_MAX_MB",
+++      darwin_is_render_server_proc() ? 128u : (darwin_is_shell_compositor_proc() ? 64u : 24u));
++    return limit;
++ }
++ 
++@@ -648,6 +666,30 @@ darwin_va_alloc(struct darwin_va *va, uint64_t size, uint64_t alignment, bool hi
++    return 0;
++ }
++ 
+++/* From the highest-address hole that fits, taking the top of it. Keeps small (<= 1 MiB) BOs packed
+++ * at the high end of the VA window so they do not pin inside freed large-surface holes. */
+++static uint64_t
+++darwin_va_alloc_high(struct darwin_va *va, uint64_t size, uint64_t alignment)
+++{
+++   if (!size || !alignment || (alignment & (alignment - 1)))
+++      return 0;
+++   struct rb_node *biggest = rb_tree_last(&va->size);
+++   if (!biggest || rb_node_data(struct darwin_va_hole, biggest, by_size)->size < size)
+++      return 0;
+++   for (struct rb_node *node = rb_tree_last(&va->address); node; node = rb_node_prev(node)) {
+++      struct darwin_va_hole *hole = rb_node_data(struct darwin_va_hole, node, by_address);
+++      if (hole->size < size)
+++         continue;
+++      const uint64_t end = hole->start + hole->size;
+++      const uint64_t at = (end - size) & ~(alignment - 1);
+++      if (at >= hole->start) {
+++         darwin_va_carve(va, hole, at, size);
+++         return at;
+++      }
+++   }
+++   return 0;
+++}
+++
++ /* The range at a client-chosen address, when it is all free. */
++ static bool
++ darwin_va_alloc_at(struct darwin_va *va, uint64_t address, uint64_t size)
++@@ -712,6 +754,8 @@ darwin_allocate_iova(struct tu_device *dev, uint64_t size, uint64_t client_iova,
++       } else {
++          *iova = darwin_va_alloc(va, size, os_page_size, true);
++       }
+++   } else if (size <= ((uint64_t)1 << 20)) {
+++      *iova = darwin_va_alloc_high(va, size, os_page_size);
++    } else {
++       *iova = darwin_va_alloc(va, size, os_page_size, false);
++    }
++@@ -729,22 +773,22 @@ darwin_free_iova(struct tu_device *dev, uint64_t iova, uint64_t size)
++ }
++ 
++ /* Hands the CPU lease, the kernel allocation and the GPU range of a BO back. VK_NOT_READY: the kernel still holds it (retry later);
++- * anything else is final (an unexpected kernel status loses the device). Called under retire->lock. */
+++ * anything else is final (an unexpected kernel status loses the device). Safe to call without retire->lock. */
++ static VkResult
++-darwin_release_native(struct tu_device *dev, struct darwin_retire_state *retire, uint64_t handle, uint64_t iova,
+++darwin_release_native(struct tu_device *dev, uint64_t handle, uint64_t iova,
++                       uint64_t size, void **mapping, uint32_t *token)
++ {
++    if (*token) {
++       if (*mapping) {
++          kern_return_t kr = IOConnectUnmapMemory64(dw.conn, *token, mach_task_self(), (mach_vm_address_t)(uintptr_t)*mapping);
++          if (kr != KERN_SUCCESS)
++-            return retire->failure = vk_device_set_lost(&dev->vk, "deferred CPU unmap failed: 0x%x", kr);
+++            return vk_device_set_lost(&dev->vk, "deferred CPU unmap failed: 0x%x", kr);
++          *mapping = NULL;
++       }
++       NativeAdrenoAbiBoCpuUnmap undo = {.handle = handle, .token = *token};
++       kern_return_t kr = dw_call(NativeAdrenoMethodBoCpuUnmap, &undo, sizeof(undo), NULL, 0);
++       if (kr != KERN_SUCCESS)
++-         return retire->failure = vk_device_set_lost(&dev->vk, "deferred CPU lease release failed: 0x%x", kr);
+++         return vk_device_set_lost(&dev->vk, "deferred CPU lease release failed: 0x%x", kr);
++       *token = 0;
++    }
++    NativeAdrenoAbiBoFree release = {.handle = handle};
++@@ -752,7 +796,7 @@ darwin_release_native(struct tu_device *dev, struct darwin_retire_state *retire,
++    if (kr == kIOReturnBusy)
++       return VK_NOT_READY;
++    if (kr != KERN_SUCCESS)
++-      return retire->failure = vk_device_set_lost(&dev->vk, "deferred BoFree failed: 0x%x", kr);
+++      return vk_device_set_lost(&dev->vk, "deferred BoFree failed: 0x%x", kr);
++    darwin_free_iova(dev, iova, size);
++    return VK_SUCCESS;
++ }
++@@ -784,15 +828,58 @@ static VkResult
++ darwin_cache_evict(struct tu_device *dev, struct darwin_retire_state *retire, unsigned at)
++ {
++    struct darwin_cached_bo *e = &retire->cache[at];
++-   VkResult result = darwin_release_native(dev, retire, e->handle, e->iova, e->size, &e->mapping, &e->token);
++-   if (result != VK_SUCCESS)
+++   VkResult result = darwin_release_native(dev, e->handle, e->iova, e->size, &e->mapping, &e->token);
+++   if (result == VK_NOT_READY)
++       return result;
+++   if (result != VK_SUCCESS) {
+++      if (retire->failure == VK_SUCCESS)
+++         retire->failure = result;
+++      return retire->failure;
+++   }
++    retire->cache_bytes -= e->size;
++    *e = retire->cache[--retire->cache_count];
++    ++retire->cache_stats.evictions;
++    return VK_SUCCESS;
++ }
++ 
+++/* Detaches retire->cache[at] under retire->lock and drops the lock across IOConnectUnmapMemory64
+++ * / BoCpuUnmap / BoFree so other threads do not stall on retire->lock during VM unmaps. Callers
+++ * must not hold pointers or indices into retire->entries or retire->cache across the call.
+++ * On VK_NOT_READY the entry is reinserted with a fresh stamp (> caller cutoff) so flush/trim loops
+++ * can skip it and continue releasing remaining eligible BOs without re-picking the busy entry. */
+++static VkResult
+++darwin_cache_evict_unlocked(struct tu_device *dev, struct darwin_retire_state *retire, unsigned at)
+++{
+++   struct darwin_cached_bo e = retire->cache[at];
+++   retire->cache_bytes -= e.size;
+++   retire->cache[at] = retire->cache[--retire->cache_count];
+++   pthread_mutex_unlock(&retire->lock);
+++   VkResult result = darwin_release_native(dev, e.handle, e.iova, e.size, &e.mapping, &e.token);
+++   pthread_mutex_lock(&retire->lock);
+++   if (result == VK_SUCCESS) {
+++      ++retire->cache_stats.evictions;
+++   } else if (result == VK_NOT_READY) {
+++      if (retire->cache_count == retire->cache_capacity) {
+++         const unsigned cap = retire->cache_capacity ? retire->cache_capacity * 2 : 64;
+++         struct darwin_cached_bo *grown = (struct darwin_cached_bo *)realloc(retire->cache, cap * sizeof(*grown));
+++         if (grown) {
+++            retire->cache = grown;
+++            retire->cache_capacity = cap;
+++         }
+++      }
+++      if (retire->cache_count < retire->cache_capacity) {
+++         e.stamp = ++retire->cache_stamp;
+++         retire->cache[retire->cache_count++] = e;
+++         retire->cache_bytes += e.size;
+++      } else if (retire->failure == VK_SUCCESS) {
+++         retire->failure = vk_device_set_lost(&dev->vk, "BO cache cannot grow to retain busy eviction");
+++      }
+++   } else if (retire->failure == VK_SUCCESS) {
+++      retire->failure = result;
+++   }
+++   return result;
+++}
+++
++ static void darwin_arm_idle_trim_locked(struct darwin_retire_state *retire);
++ 
++ /* Called under retire->lock with a BO whose fence completed. True: the cache took it whole. */
++@@ -843,19 +930,27 @@ darwin_cache_put(struct tu_device *dev, struct darwin_retire_state *retire, cons
++    return true;
++ }
++ 
++-/* The most recently cached BO of a class (its pages are the warmest). A BO the caller needs zeroed must have a CPU view to zero it by. */
+++/* The most recently cached BO of a class (its pages are the warmest). A BO the caller needs zeroed must have a CPU view to zero it by;
+++ * otherwise prefer matching CPU-view state so host-visible allocations reuse mapped BOs and GPU-only ones do not steal them. */
++ static bool
++-darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_only, bool need_mapping, struct darwin_cached_bo *out)
+++darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_only,
+++                 bool need_mapping, bool want_mapping, struct darwin_cached_bo *out)
++ {
++    ++retire->cache_stats.lookups;
++    int best = -1;
++    for (unsigned i = 0; i < retire->cache_count; ++i) {
++       const struct darwin_cached_bo *e = &retire->cache[i];
++-      /* The class asked for, or a BO up to a quarter larger (the smallest such, then the most recent). */
++-      if (e->size >= size && e->size - size <= size / 4 && e->read_only == read_only && (!need_mapping || e->mapping) &&
++-          (best < 0 || e->size < retire->cache[best].size ||
++-           (e->size == retire->cache[best].size && e->stamp > retire->cache[best].stamp)))
++-         best = (int)i;
+++      /* The class asked for, or a BO up to a quarter larger (prefer matching CPU-view state, smallest, then most recent). */
+++      if (e->size < size || e->size - size > size / 4 || e->read_only != read_only || (need_mapping && !e->mapping))
+++         continue;
+++      if (best >= 0) {
+++         const struct darwin_cached_bo *b = &retire->cache[best];
+++         const bool e_match = !!e->mapping == want_mapping;
+++         const bool b_match = !!b->mapping == want_mapping;
+++         if (e_match != b_match ? !e_match : (e->size != b->size ? e->size > b->size : e->stamp <= b->stamp))
+++            continue;
+++      }
+++      best = (int)i;
++    }
++    if (best >= 0) {
++       *out = retire->cache[best];
++@@ -873,8 +968,26 @@ static bool
++ darwin_cache_flush(struct tu_device *dev, struct darwin_retire_state *retire)
++ {
++    bool any = retire->cache_count != 0;
++-   for (unsigned i = retire->cache_count; i-- > 0;)
++-      darwin_cache_evict(dev, retire, i);
+++   const uint64_t cutoff = retire->cache_stamp;
+++   for (;;) {
+++      int victim = -1;
+++      for (unsigned i = 0; i < retire->cache_count; ++i) {
+++         if (retire->cache[i].stamp <= cutoff) {
+++            victim = (int)i;
+++            break;
+++         }
+++      }
+++      if (victim < 0)
+++         break;
+++      VkResult ev = darwin_cache_evict_unlocked(dev, retire, (unsigned)victim);
+++      if (ev == VK_NOT_READY) {
+++         if (retire->failure != VK_SUCCESS)
+++            break;
+++         continue;
+++      }
+++      if (ev != VK_SUCCESS)
+++         break;
+++   }
++    if (any)
++       ++retire->cache_stats.flushes;
++    return any;
++@@ -897,9 +1010,27 @@ darwin_cache_trim(struct tu_device *dev, struct darwin_retire_state *retire)
++    if (now == retire->cache_cleaned_s)
++       return;
++    retire->cache_cleaned_s = now;
++-   for (unsigned i = retire->cache_count; i-- > 0;)
++-      if (now - retire->cache[i].freed_s > 1)
++-         darwin_cache_evict(dev, retire, i);
+++   const uint64_t cutoff = retire->cache_stamp;
+++   for (;;) {
+++      int victim = -1;
+++      for (unsigned i = 0; i < retire->cache_count; ++i) {
+++         const struct darwin_cached_bo *e = &retire->cache[i];
+++         if (e->stamp <= cutoff && now > e->freed_s && now - e->freed_s > 1) {
+++            victim = (int)i;
+++            break;
+++         }
+++      }
+++      if (victim < 0)
+++         break;
+++      VkResult ev = darwin_cache_evict_unlocked(dev, retire, (unsigned)victim);
+++      if (ev == VK_NOT_READY) {
+++         if (retire->failure != VK_SUCCESS)
+++            break;
+++         continue;
+++      }
+++      if (ev != VK_SUCCESS)
+++         break;
+++   }
++ }
++ 
++ /* The process's memory-pressure source, made once: libdispatch delivers the kernel's memorystatus levels to it. */
++@@ -954,11 +1085,14 @@ darwin_reap_locked(struct tu_device *dev, struct darwin_retire_state *retire)
++          }
++       }
++       if (ready && !(bo->cacheable && darwin_cache_put(dev, retire, bo))) {
++-         VkResult released = darwin_release_native(dev, retire, bo->handle, bo->iova, bo->size, &bo->mapping, &bo->token);
+++         VkResult released = darwin_release_native(dev, bo->handle, bo->iova, bo->size, &bo->mapping, &bo->token);
++          if (released == VK_NOT_READY)
++             ready = false;   /* the kernel still holds it: try again at the next sweep */
++-         else if (released != VK_SUCCESS)
++-            return released;
+++         else if (released != VK_SUCCESS) {
+++            if (retire->failure == VK_SUCCESS)
+++               retire->failure = released;
+++            return retire->failure;
+++         }
++       }
++       if (ready) {
++          ++retire->reaped;
++@@ -1043,9 +1177,26 @@ tu_darwin_bo_cache_trim(uint64_t max_age_s)
++          darwin_cache_flush(dev, retire);
++       } else {
++          const uint64_t now = (uint64_t)(os_time_get_nano() / 1000000000);
++-         for (unsigned i = retire->cache_count; i-- > 0;) {
++-            if (now >= retire->cache[i].freed_s && now - retire->cache[i].freed_s >= max_age_s)
++-               darwin_cache_evict(dev, retire, i);
+++         const uint64_t cutoff = retire->cache_stamp;
+++         for (;;) {
+++            int victim = -1;
+++            for (unsigned i = 0; i < retire->cache_count; ++i) {
+++               const struct darwin_cached_bo *e = &retire->cache[i];
+++               if (e->stamp <= cutoff && now >= e->freed_s && now - e->freed_s >= max_age_s) {
+++                  victim = (int)i;
+++                  break;
+++               }
+++            }
+++            if (victim < 0)
+++               break;
+++            VkResult ev = darwin_cache_evict_unlocked(dev, retire, (unsigned)victim);
+++            if (ev == VK_NOT_READY) {
+++               if (retire->failure != VK_SUCCESS)
+++                  break;
+++               continue;
+++            }
+++            if (ev != VK_SUCCESS)
+++               break;
++          }
++       }
++       evicted = before > retire->cache_bytes ? before - retire->cache_bytes : 0;
++@@ -1106,6 +1257,8 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
++          return collected;
++    } else {
++       struct darwin_cached_bo hit;
+++      const bool need_mapping = !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE);
+++      const bool want_mapping = need_mapping || !!(mem_property & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
++       /* The retired BOs are swept (a kernel call for each fence and each release, under the lock every allocating thread
++        * takes) only when the cache has nothing for this allocation: an allocation the cache serves costs no kernel call.
++        * Sweeping before every allocation made each command stream chunk of a render pass wait for the lock behind another
++@@ -1114,12 +1267,14 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
++       pthread_mutex_lock(&retire->lock);
++       VkResult swept = retire->failure;
++       reused = swept == VK_SUCCESS &&
++-               darwin_cache_get(retire, alloc_size, read_only, !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE), &hit);
+++               darwin_cache_get(retire, alloc_size, read_only, need_mapping, want_mapping, &hit);
++       if (swept == VK_SUCCESS && !reused && retire->count) {
++          swept = darwin_reap_locked(dev, retire);
++          if (swept == VK_SUCCESS) {
++             darwin_cache_trim(dev, retire);
++-            reused = darwin_cache_get(retire, alloc_size, read_only, !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE), &hit);
+++            swept = retire->failure;
+++            reused = swept == VK_SUCCESS &&
+++                     darwin_cache_get(retire, alloc_size, read_only, need_mapping, want_mapping, &hit);
++          }
++       }
++       pthread_mutex_unlock(&retire->lock);
+diff --git a/patches/mesa/turnip-darwin-lazy-pipeline-cache.patch b/patches/mesa/turnip-darwin-lazy-pipeline-cache.patch
+new file mode 100644
+index 0000000..2e07c35
+--- /dev/null
++++ b/patches/mesa/turnip-darwin-lazy-pipeline-cache.patch
+@@ -0,0 +1,22 @@
++diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
++index 0a76094..3177449 100644
++--- a/src/freedreno/vulkan/tu_device.cc
+++++ b/src/freedreno/vulkan/tu_device.cc
++@@ -1875,7 +1875,17 @@ tu_physical_device_init(struct tu_physical_device *device,
++    mesa_bytes_to_hex(buf, device->cache_uuid, VK_UUID_SIZE);
++    device->vk.disk_cache = disk_cache_create(device->name, buf, 0);
++ 
+++#ifdef TU_HAS_DARWIN
+++   /* Defer VkPipelineCache shader deserialization until lookup so seeding the
+++    * shared system cache blob does not eagerly upload every cached shader into
+++    * wired pipeline_suballoc/pvtmem BOs in idle clients (Issue #85). */
+++   device->vk.pipeline_cache_import_ops =
+++      debug_get_bool_option("TU_DARWIN_EAGER_PIPELINE_CACHE", false)
+++         ? cache_import_ops
+++         : NULL;
+++#else
++    device->vk.pipeline_cache_import_ops = cache_import_ops;
+++#endif
++ 
++    /* gen8 and onwards must use kernel UAPI for perfcntr management */
++    device->is_perf_cntr_selectable &= (device->info->chip <= 7);
+diff --git a/patches/mesa/turnip-darwin-surface-lock-waits.patch b/patches/mesa/turnip-darwin-surface-lock-waits.patch
+new file mode 100644
+index 0000000..4f0741f
+--- /dev/null
++++ b/patches/mesa/turnip-darwin-surface-lock-waits.patch
+@@ -0,0 +1,41 @@
++diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
++--- a/src/freedreno/vulkan/tu_knl_darwin.cc
+++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
++@@ -1482,6 +1482,37 @@ tu_darwin_query_surface_gen(uint64_t raw_memory)
++    return kr == KERN_SUCCESS ? rep.gen : 0;
++ }
++ 
+++static constexpr uint32_t kNativeAdrenoParamsSurfaceLockWaits = 1u << 24;
+++
+++extern "C" __attribute__((visibility("default"))) uint32_t tu_darwin_supports_surface_lock_waits(void);
+++extern "C" __attribute__((visibility("default"))) uint32_t
+++tu_darwin_supports_surface_lock_waits(void)
+++{
+++   return (dw.conn &&
+++           (dw.params.flags & NativeAdrenoParamsSubmitManifest) &&
+++           (dw.params.flags & kNativeAdrenoParamsSurfaceLockWaits))
+++          ? 1u : 0u;
+++}
+++
+++extern "C" __attribute__((visibility("default"))) uint32_t tu_darwin_bo_set_surface_id(uint64_t raw_memory, uint32_t surface_id);
+++extern "C" __attribute__((visibility("default"))) uint32_t
+++tu_darwin_bo_set_surface_id(uint64_t raw_memory, uint32_t surface_id)
+++{
+++   if (!raw_memory || !surface_id || !dw.conn)
+++      return 0u;
+++   VK_FROM_HANDLE(tu_device_memory, mem, (VkDeviceMemory)(uintptr_t)raw_memory);
+++   if (!mem || !mem->bo || !mem->bo->darwin_handle)
+++      return 0u;
+++   NativeAdrenoAbiMetadata req = { .handle = mem->bo->darwin_handle, .bytes = 12u };
+++   static const char kTag[8] = { 'I', 'O', 'S', 'u', 'r', 'f', 'I', 'D' };
+++   memcpy(req.text, kTag, 8);
+++   req.text[8]  = (char)(surface_id & 0xffu);
+++   req.text[9]  = (char)((surface_id >> 8) & 0xffu);
+++   req.text[10] = (char)((surface_id >> 16) & 0xffu);
+++   req.text[11] = (char)((surface_id >> 24) & 0xffu);
+++   return dw_call(NativeAdrenoMethodSetMetadata, &req, sizeof(req), NULL, 0) == KERN_SUCCESS ? 1u : 0u;
+++}
+++
++ /* Submissions that took more than one kernel submission: [0] such submissions, [1] cuts made where a command buffer begins, [2] cuts
++  * made inside a command stream (no command buffer began within reach), [3] the most indirect buffers one submission had.
++  */
+diff --git a/patches/mesa/turnip-no-disk-cache-echo-on-load.patch b/patches/mesa/turnip-no-disk-cache-echo-on-load.patch
+new file mode 100644
+index 0000000..6287bbc
+--- /dev/null
++++ b/patches/mesa/turnip-no-disk-cache-echo-on-load.patch
+@@ -0,0 +1,25 @@
++diff --git a/src/vulkan/runtime/vk_pipeline_cache.c b/src/vulkan/runtime/vk_pipeline_cache.c
++index 97f184c..84084f5 100644
++--- a/src/vulkan/runtime/vk_pipeline_cache.c
+++++ b/src/vulkan/runtime/vk_pipeline_cache.c
++@@ -597,9 +597,18 @@ vk_pipeline_cache_load(struct vk_pipeline_cache *cache,
++       const struct vk_pipeline_cache_object_ops *ops =
++          find_ops_for_type(cache->base.device->physical, type);
++ 
+++      /* Objects loaded from pInitialData already come from a persisted
+++       * VkPipelineCache blob on disk (e.g. metal2vulkan's primed
+++       * pipelines-<hash>). Echoing thousands of precompiled shaders back
+++       * through disk_cache_put() saturates Mesa's disk$0..3 threads with
+++       * redundant zlib+UFS writes on every process start; genuinely new
+++       * shaders still populate disk_cache via vk_pipeline_cache_add_object().
+++       */
++       struct vk_pipeline_cache_object *object =
++-         vk_pipeline_cache_create_and_insert_object(cache, key_data, key_size,
++-                                                    data, data_size, ops);
+++         vk_pipeline_cache_object_deserialize(cache, key_data, key_size,
+++                                              data, data_size, ops);
+++      if (object != NULL)
+++         object = vk_pipeline_cache_insert_object(cache, object);
++ 
++       if (object == NULL) {
++          vk_pipeline_cache_log(cache, "Failed to load pipeline cache object");
