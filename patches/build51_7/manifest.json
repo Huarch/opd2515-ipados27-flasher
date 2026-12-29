@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "build_id": "b51_7-39367ec1",
+  "target_device": "OPD2515 (OPPO Pad Mini, SM8845P / Adreno 829)",
+  "target_os": "iPadOS 27.0.1 (24A446)",
+  "pure_text_only": true,
+  "apple_or_oppo_binaries_included": false,
+  "patches": [
+    {
+      "id": "opd2515-release",
+      "patch": "opd2515-release.patch",
+      "upstream_url": "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release.git",
+      "base_commit": "a37fbc5ac46bce28b51e70884ec14977ab74fd40",
+      "target_relpath": ".",
+      "license": "BSD-2-Clause-Patent",
+      "description": "OPD2515 iPadOS 27 (24A446) Build #51.7: all Build #51.3 optimizations + IrisSession/VtHost YouTube AV1 seamless playback fix (no mid-video skip), GT9966 HBP rank-1 OLED beat CMR touch suppression, Rear SC1320CS fine-gain 0x3e07 register fix (E3 stock disassembly verified) + 0x3e06=0x00, damped 50 Hz anti-banding AE (10 ms quantization + 15% band hysteresis), Rear DW9800W 11-step directional CDAF + oneshot-to-CAF auto-resume, Virtual UVC 30 fps pacing fix, and full ASan/UBSan host tests (64/64)",
+      "files_modified": 97,
+      "files_added": 124,
+      "bytes": 4127434,
+      "sha256": "b5abd3c4cdb295aa24c68fa5b76819ab7e33f1df4164a9200991daf075c0712c"
+    },
+    {
+      "id": "unixnu",
+      "patch": "unixnu.patch",
+      "upstream_url": "https://github.com/GuangYiDing/UniXNU.git",
+      "base_commit": "d04083801401a720873e8facd3d19a2195b94182",
+      "target_relpath": "work/UniXNU",
+      "license": "BSD-2-Clause-Patent (patches/mesa/*: MIT)",
+      "description": "UniXNU iPadOS 27 appsync/devicetree/4K-slide updates and Mesa Turnip patches (A8xx disjoint tile cull, autotune GMEM MSAA transient, Darwin BO cache VA/unlocked evict, lazy pipeline cache, surface lock waits, no disk-cache echo on load)",
+      "files_modified": 8,
+      "files_added": 6,
+      "bytes": 83606,
+      "sha256": "980aa261fa682bad0754e92fd0daff908ad4559245e9f4c29f81fce0db7b20d6"
+    },
+    {
+      "id": "adreno-metal",
+      "patch": "adreno-metal.patch",
+      "upstream_url": "https://github.com/GuangYiDing/AdrenoMetal.git",
+      "base_commit": "3259f3a09f7381f622c9a093380e07234a4061d7",
+      "target_relpath": "work/UniXNU/drivers/AdrenoMetal",
+      "license": "MIT",
+      "description": "AdrenoMetal iPadOS 27 Build #51.7: render-server async dual-core Vulkan encode (backboardd) + inline encode for apps, iPadOS wallpaper MSAA supportsTextureSampleCount:4 fix, CI_ENABLE_MPS=0, surface-lock-waits (0101), Weather XR10, and OpdCameraBuiltInShim no-ANE Espresso/Vision/ANODv5 neural-burn block (88.4C -> 37.6C camera thermal fix)",
+      "files_modified": 21,
+      "files_added": 3,
+      "bytes": 427094,
+      "sha256": "127fe8f3b617e40352e749e5a55f8ca823378e7d2e021dfd338d6b331bf2eefc"
+    },
+    {
+      "id": "gop-framebuffer",
+      "patch": "gop-framebuffer.patch",
+      "upstream_url": "https://github.com/UniXNU/GopFramebuffer.git",
+      "base_commit": "2bb3503f0d6206a14011abe5104448e82700f19d",
+      "target_relpath": "work/UniXNU/drivers/GopFramebuffer",
+      "license": "BSD-2-Clause-Patent",
+      "description": "GopFramebuffer iPadOS 27 120 Hz latch scheduling, swap/display-watch pacing, and OLED wake-flash defer-to-CoreBrightness support",
+      "files_modified": 2,
+      "files_added": 0,
+      "bytes": 40814,
+      "sha256": "609467842b9fd6dbc419623a9d89cf0ae3ac8738336fdceaf2b501dd2a781f83"
+    },
+    {
+      "id": "software-aes",
+      "patch": "software-aes.patch",
+      "upstream_url": "https://github.com/UniXNU/SoftwareAES.git",
+      "base_commit": "e060206f9128b40569edf12b46991828fa4633d3",
+      "target_relpath": "work/UniXNU/drivers/SoftwareAES",
+      "license": "BSD-2-Clause-Patent",
+      "description": "SoftwareAES iPadOS 27 (24A446) selector & ARMv8 crypto acceleration updates",
+      "files_modified": 1,
+      "files_added": 0,
+      "bytes": 11580,
+      "sha256": "3481b216f79771dd574ff9023f5dab9153e9361ef98049bdc497e073882d78d8"
+    },
+    {
+      "id": "xnu-prelink",
+      "patch": "xnu-prelink.patch",
+      "upstream_url": "https://github.com/GuangYiDing/XnuPrelink.git",
+      "base_commit": "13de59f8d644a3748385f6f0757e0cb9cf4ba52f",
+      "target_relpath": "work/UniXNU/kits/XnuPrelink",
+      "license": "BSD-2-Clause-Patent",
+      "description": "XnuPrelink iPadOS 27 (24A446) fileset layout and OPD2515 symbol fixture updates",
+      "files_modified": 2,
+      "files_added": 1,
+      "bytes": 6341,
+      "sha256": "00a0d4c3ee3a32fc2eafb079c3316102c338749f496d742ec3f5c2c223f403ce"
+    }
+  ]
+}

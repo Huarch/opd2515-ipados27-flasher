@@ -39,14 +39,15 @@
 - **CoreImage `CI_ENABLE_MPS=0`（69.3× 提速）与 `nmb-cache-publish` 指数退避**：在 iPadOS 侧默认关闭无 ANE 模拟的 MPS CoreImage 路径（`CIBoxBlur r=25` 实机 **`578 ms → 8.3 ms`，提速 69.3×**），并将 `AdrenoMetal` 缓存发布轮询改为指数退避（`250 ms → 10 s`），空闲时减少 40× 无效目录扫描。
 - **iPadOS 27 `IOMFB` 完整帧同步链路 & 电源键 OLED 真息屏/零闪白唤醒**：针对 `24A446` 内核提取并验证全部 9 个 PAC vtable 槽位，补齐 `FrameInfo` / `SwapInfo` / `RelbufInfo` 回调、120 帧 PLL 锚点与 SMMU CB3 预映射；电源键直发 BOE XN254 面板真 `SLEEP IN` / `WAKE OUT` 指令并由 `CoreBrightness` 接管首帧点亮，配合 **2.0 ms** ALS 首采样唤醒，彻底消除亮屏闪白。
 - **还原 BOE XN254 OLED 通透质感**：切回干净的 8-bit BGRA sRGB 管线并默认直通 DSPP、关闭未校准 ALS 引发的假原彩色温衰减、按实测面板亮度点重标定 30%–80% 日常亮度曲线，并消除 DPU 背光 DMA 最高 `6.25 ms` 的 CPU 忙等。
-- **汇顶 GT9966 19 MHz 实跑 17.1 MHz SPI + 反极性死区 ~170 ms 自愈、大键盘与圆角适配**：自动握手验证高主频 SPI 速率（`17.1 MHz`，单帧读时 ~`1.7 ms`），触控线程提升至实时调度、切换 DMA 前 `spiT0` 真实时间戳，空闲时平滑切入与硬件锁相的低功耗空闲触控 PLL（`tear=0`）；**Build #51.3 新增反极性基线自愈算法**，彻底消除开机/亮屏时握持屏幕边缘导致的永久触控死区（如回车键区）与 `fast=0` 锁死，松手 ~170 ms 内自动恢复；同时优化 1-Euro 滤波延迟（`smoothLevel=1`）、按 8.8 寸屏调大原生 iPad 键盘比例、修复底部上滑手势与 Dock 触控，并修正顶部左右状态栏被屏幕圆角裁切的问题。
+- **汇顶 GT9966 19 MHz 实跑 17.1 MHz SPI + 反极性死区 ~170 ms 自愈 + OLED 拍频共模抑制、大键盘与圆角适配**：自动握手验证高主频 SPI 速率（`17.1 MHz`，单帧读时 ~`1.7 ms`），触控线程提升至实时调度、切换 DMA 前 `spiT0` 真实时间戳，空闲时平滑切入与硬件锁相的低功耗空闲触控 PLL（`tear=0`）；**Build #51.3–#51.5 新增反极性基线自愈算法与 HBP Rank-1 OLED 拍频共模抑制（CMR）**，彻底消除开机/亮屏时握持屏幕边缘导致的永久触控死区（如回车键区）、`fast=0` 锁死与屏幕显示拍频干扰，松手 ~170 ms 内自动恢复；同时优化 1-Euro 滤波延迟（`smoothLevel=1`）、按 8.8 寸屏调大原生 iPad 键盘比例、修复底部上滑手势与 Dock 触控，并修正顶部左右状态栏被屏幕圆角裁切的问题。
 
 ### 2. GPU 流水线、内核验签、系统守护进程排障、温控平衡与亮屏 IFPC
 - **解除单环 Adreno 829 `waitUntilScheduled` 同步死等 & `SurfaceGenTable` 精确追踪**：针对单 FIFO 环 Adreno 829 移除冗余整帧 GPU 阻塞等待，实测 `IOSurface` 调度延迟降低 **7.8×**（`1.32 ms → 0.17 ms`），App→合成器流水线吞吐提升 **2.57×**（`0.61 ms/帧`）；重写 GPU `SurfaceGenTable`（`<= 3` 页小表面直通 PFN 锚点、`16384/2048` 扩容 SoA 索引与只读物理别名隔离），消除 `IOSurface` 代际查询溢出退化为 `0x0`，并新增 `kern.opd2515.agx_sgen` / `fb5c` 只读遥测 sysctl。
 - **根治 `SpringBoard` 卡顿、自动息屏失效、`dasd` 风暴与小组件闪退**：通过 `CommCenter-noncellular` 消除 `SpringBoard` 每秒 1 Hz `CTServerConnection` 主线程卡顿与反复重置背光空闲计时器的问题（原生自动锁屏恢复正常）；恢复 `contextstored` 彻底消除 `dasd` 18.3% CPU 的 CoreDuet 轮询风暴；恢复 `siriactionsd` 修复桌面/控制中心 `WidgetKit` `SIGTRAP` 闪退；停用无 Apple SEP 环境的 `prngseedd` 死循环。
 - **内核 ARMv8 硬件 SHA-256 + 32 路分片锁 + Jetsam 死区保护**：在内核 `corecrypto_sha2` 接入叶安全 ARMv8 硬件 SHA-256 指令（`384` 条硬件指令，稳态 `830–1,000 MiB/s`），同时为 APFS/Sandbox 解锁硬件验签；将 `cs_native4k_lazy_lock` 拆分为 32 路分片锁，锁等待耗时降低 **56.5%**（`0.47 us/块`）；补齐内核 `Jetsam` 死区下限（为 `mediaplaybackd`、`airplayd`、`SBRendererService`、`assetsd` 及 `25–64 MiB` 区间 `MEMLIMIT_INACTIVE_FATAL` 守护进程抬升安全内存下限），防止 Metal/Turnip 与媒体后台服务被误杀。
-- **Build #51.3 极致流畅引擎（同步上游 + 桌面壁纸修复 + 消除 3.4× GPU 195 MHz 降频陷阱）**：
+- **Build #51.3–#51.4 极致流畅引擎 & YouTube AV1 硬解无跳播修复（同步上游 + 桌面壁纸修复 + 消除 3.4× GPU 195 MHz 降频陷阱）**：
   - 同步上游 UFS 并行读写/直传/缓存一致、Turnip 视口剔除/延迟管线缓存/表面锁等待（`0101`）、Metal `MTLArgumentEncoder`、Iris 视频、相机与 Wi-Fi/BT 底层演进；
+  - **修复 Safari / YouTube AV1 播放中途自动跳下一个视频（Build #51.4）**：补齐 `IrisSession` / `VtHost` AV1 硬解管线属性同步与帧提交稳健性，消除 WebKit 媒体管线错误触发的提前切集；
   - 修复 iPadOS 桌面动态壁纸黑屏（将 `METAL2VULKAN_HONEST_SAMPLES` 严格限定为仅 macOS 默认开启，保留 iPadOS `supportsTextureSampleCount:4`）；
   - 恢复 `backboardd` 独立双核异步 Vulkan 编码线程（仅对渲染服务端关闭 `INLINE_ENCODE`，普通 App 保留低延迟直编）；
   - 解除插电温控误限频（`kBalanced` 对齐原厂 `43°C` 起点，`<= 39.9°C` 不限频，维持满血 `3.32 / 3.80 GHz`，保留全部 `120°C` 核心急停与高温安全上限）；
@@ -61,10 +62,11 @@
 ### 4. 音频（立体声扬声器 & 麦克风）
 - **扬声器 + 麦克风全链路可用**：接入高通 ADSP / AudioReach 与 CoreAudio `IOAudio2Device`，实现清晰洪亮的立体声外放以及内置麦克风拾音/录音/FaceTime 通话；同步排查并修复配套应用「源商店」打开时独占音频会话打断背景音乐的问题。
 
-### 5. 前后双摄、单遍 4 线程 30 fps 内核 ISP、硬件对焦与 FaceTime
-- **前后置双摄（SC1320CS 后摄 + SC820CS 前摄）与单遍 4 条带 SWAR-CCM 内核 ISP**：将内核 RAW10→NV12 去马赛克与锐化融合为单遍 1 屏障 4 条带并行 SWAR-CCM 管线（较单线程加速 **6.2×**），配合室内增益优先 AE 与稳定 30 fps 虚拟 UVC 输送，解决相机方向校准、长时间预览黑屏、原生相机闪退与切换前置无响应，支持 FaceTime 前后摄流畅视频通话。
-- **消除 iPadOS 27 `RingLight` / `BWBackgroundBlurNode` / `PTEffect` / `LensSmudge` 无 ANE Espresso 卡顿**：在 `OpdCameraBuiltInShim` 中精准屏蔽 OPD2515 内置虚拟相机上的无 ANE 神经视频特效与 `Camera.app` CPU Quagga 轮询，实机 `cameracaptured` 内存直降 **`-165 MB` RSS**，彻底消除相机预览 GPU 堵车（真实外接 USB-C 摄像头完全不受影响）。
-- **后置 DW9800W VCM 对焦、工厂 EEPROM 标定与点按 ROI 全链路打通**：提高 `TFE0 WM[23]` 流工作线程实时调度预算并补齐 45 ms 整槽 DRAM 恢复机制，进一步稳住冷启动首帧流；修正后置 `ivymain_eeprom` 工厂微距/无穷远寄存器地址（`0x071f`/`0x0721`）实现开机直通工厂标定；按真实 `~22 ms` SAC4 特性用寄存器 `0x05` BUSY 轮询等待马达停稳、放宽重力偏移行程（`290..820`）并接入增益自适应多尺度 CDAF + 3 点抛物线插值（实机覆盖无穷远 `dac=371` 至微距 `dac=733`）；并通过标准 UVC `CT_PANTILT_ABSOLUTE` 8 字节通道在 `cameracaptured` 与虚拟 UVC 驱动间端到端打通原生 `AVCaptureDevice` 点按对焦与点按测光 ROI。
+### 5. 前后双摄、单遍 4 线程 30 fps 内核 ISP、低功耗温控、硬件对焦与 50 Hz 防频闪 AE
+- **前后置双摄（SC1320CS 后摄 + SC820CS 前摄）与单遍 4 条带 SWAR-CCM 内核 ISP**：将内核 RAW10→NV12 去马赛克与锐化融合为单遍 1 屏障 4 条带并行 SWAR-CCM 管线（较单线程加速 **6.2×**），配合 **Build #51.6 虚拟 UVC 30 fps 步调修复**（30 fps 档移除冗余前向休眠，稳定实测 **`29.9 FPS`**），解决相机方向校准、长时间预览黑屏、原生相机闪退与切换前置无响应，支持 FaceTime 前后摄流畅视频通话。
+- **Build #51.6 根治开相机即爆热（`88.4°C → 37.6°C`）**：在 `OpdCameraBuiltInShim` 中全面拦截无 ANE 环境下 `cameracaptured` 自动拉起的 CoreMedia / Vision / Espresso / `ANODv5` 人脸与目标检测神经管线（`faceDetectionConfiguration`、7 个无 ANE AI/ML 开关、`visualIntelligenceCameraEnabled` 与 `FigObjectDetectionMetadataGenerator`）及 `RingLight` / `BWBackgroundBlurNode` / `PTEffect` / `LensSmudge` / Quagga 轮询，实机 `Espresso/Vision/ANODv5` 加载降为 **0 次**，相机最高芯片温度从 **`88.4°C` 直降至 `37.6°C`**（GPU `37.0°C`），`cameracaptured` 平均 GPU 等待减半（`5.46 ms → 2.76 ms`）、RSS 直降 **`-165 MB`**（真实外接 USB-C 摄像头完全不受影响）。
+- **Build #51.7 彻底根治后摄画面忽明忽暗（原厂驱动反汇编实锤 + 50 Hz 防频闪阻尼 AE）**：反汇编原厂 Android `com.qti.sensor.ivymain.so`（`FillExposureSettings @0x5f98`）定位并修复后摄 SC1320CS 精细增益错写 `0x3e08` 寄存器的硬件 Bug（修正为前后摄统一写入真细增益 **`0x3e07`**，并显式清零数字粗增益 `0x3e06=0x00`），同时为 AE 引入 `Kp=0.55` 阻尼限幅与国内 **50 Hz 市电 10.0 ms 防频闪量化**（后摄 `960 / 1920 / 2880`、前摄 `750 / 1500 / 2250` + 15% 跨档滞回，余量交由 `0x3e07` 细增益无级平滑过渡），彻底消除 2×–8× 亮度跳变与室内灯光闪烁。
+- **Build #51.6 后置 DW9800W VCM 11 步方向性 CDAF、工厂 EEPROM 标定与点按自动复追**：提高 `TFE0 WM[23]` 流工作线程实时调度预算并补齐 45 ms 整槽 DRAM 恢复机制，将 UVC 控制应用移出 `BUF_DONE` 临界路径（`rearm` 由 `23 → 1`）；修正后置 `ivymain_eeprom` 工厂微距/无穷远寄存器地址（`0x071f`/`0x0721`）直通工厂标定；升级为 11 步均匀 50-DAC 粗扫 + 方向性粗/细扫 + 早峰停扫 + 等中点抛物线插值保护，以及**点按单次对焦（`OneShot`）移动镜头后自动切回中心连续追焦（`CAF`）**，通过 UVC `CT_PANTILT_ABSOLUTE` 8 字节通道端到端打通原生 `AVCaptureDevice` 点按对焦与测光 ROI。
 
 ### 6. 全套传感器、电源按键、USB-C OTG 与无损双系统生态
 - **全套传感器与自动旋转**：接齐加速度计、陀螺仪、磁力计、环境光与方向传感器，修复横竖屏旋转震颤/卡死与自动亮度跳变过于敏感的问题；同步保留汇顶 GT9966 手写笔（OPPO Pencil 3）HID 通道。
@@ -72,24 +74,24 @@
 
 ---
 
-## 从源码复现 Build #51.3 优化内核 / Build #51.3 Pure-Source Patchset
+## 从源码复现 Build #51.7 优化内核 / Build #51.7 Pure-Source Patchset
 
-本仓库现已完整导出经过实机验证的 **Build #51.3（`b51_3-a6f551bb`）纯文本源码补丁集**（[`patches/build51_3/`](./patches/build51_3/)，共 6 份 UTF-8 unified diff，**0 二进制补丁块、0 Apple/OPPO 闭源资产**；旧版 Build #50 补丁集同步归档于 [`patches/build50/`](./patches/build50/)）以及零依赖补丁验证/拉取/原子应用脚本 [`apply_build50_patches.py`](./skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py)（默认指向 `patches/build51_3/manifest.json`）。只要你自备官方 Apple iPadOS 27.0.1（`24A446`）IPSW 与自己已 Root 的 OPD2515 平板固件，即可在本地 Apple Silicon Mac 上 100% 复现上述全部 Build #51.3 底层优化：
+本仓库现已完整导出经过实机验证的 **Build #51.7（`b51_7-39367ec1`）纯文本源码补丁集**（[`patches/build51_7/`](./patches/build51_7/)，共 6 份 UTF-8 unified diff，**0 二进制补丁块、0 Apple/OPPO 闭源资产**；旧版 Build #51.3 与 Build #50 补丁集同步归档于 [`patches/build51_3/`](./patches/build51_3/) 与 [`patches/build50/`](./patches/build50/)）以及零依赖补丁验证/拉取/原子应用脚本 [`apply_build50_patches.py`](./skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py)（默认指向 `patches/build51_7/manifest.json`）。只要你自备官方 Apple iPadOS 27.0.1（`24A446`）IPSW 与自己已 Root 的 OPD2515 平板固件，即可在本地 Apple Silicon Mac 上 100% 复现上述全部 Build #51.7 底层优化：
 
 ```bash
-# 1. 离线校验 patches/build51_3/ 下 6 份补丁的 SHA-256、UTF-8 与零二进制完整性
+# 1. 离线校验 patches/build51_7/ 下 6 份补丁的 SHA-256、UTF-8 与零二进制完整性
 python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py --verify-only --json
 
 # 2. 对已有上游锁定工作区执行只读预检（核对 6 个精确基线 commit + git apply --check）
 python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py \
-  --workspace ./opd2515-build51_3 --dry-run --json
+  --workspace ./opd2515-build51_7 --dry-run --json
 
-# 3. 全新目录一键克隆 6 个锁定上游仓库 + 子模块，并原子化通过预检后打上全部 Build #51.3 补丁
+# 3. 全新目录一键克隆 6 个锁定上游仓库 + 子模块，并原子化通过预检后打上全部 Build #51.7 补丁
 python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py \
-  --workspace ./opd2515-build51_3 --clone --apply --json
+  --workspace ./opd2515-build51_7 --clone --apply --json
 ```
 
-完整 6 步本地编译、4K 签名、打包与 `gpuprobe=215` / `usbcon` 避坑指南，请阅读 **[BUILD_FROM_SOURCE.md](./skills/opd2515-ipados27-flasher/references/BUILD_FROM_SOURCE.md)**，补丁清单与上游许可证见 **[patches/build51_3/manifest.json](./patches/build51_3/manifest.json)** 与 **[patches/build51_3/LICENSE.md](./patches/build51_3/LICENSE.md)**（如需旧版 Build #50，可附加 `--manifest patches/build50/manifest.json`）。
+完整 6 步本地编译、4K 签名、打包与 `gpuprobe=215` / `usbcon` 避坑指南，请阅读 **[BUILD_FROM_SOURCE.md](./skills/opd2515-ipados27-flasher/references/BUILD_FROM_SOURCE.md)**，补丁清单与上游许可证见 **[patches/build51_7/manifest.json](./patches/build51_7/manifest.json)** 与 **[patches/build51_7/LICENSE.md](./patches/build51_7/LICENSE.md)**（如需旧版，可附加 `--manifest patches/build51_3/manifest.json` 或 `--manifest patches/build50/manifest.json`）。
 
 ---
 
@@ -117,11 +119,11 @@ python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py \
 
 ## License, Copyright & Compliance / 许可协议、版权与合规声明
 
-- **License / 协议分离（[MITNC-1.0 — MIT + NO CLAUDE](LICENSE) 与上游补丁许可证 [patches/build50/LICENSE.md](./patches/build50/LICENSE.md)）**：
+- **License / 协议分离（[MITNC-1.0 — MIT + NO CLAUDE](LICENSE) 与上游补丁许可证 [patches/build51_7/LICENSE.md](./patches/build51_7/LICENSE.md)）**：
   - **本仓库原创刷机脚本、Agent Skill、单元测试与文档**（`skills/`、`tests/`、`README.md`）：采用 **[MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)](https://github.com/the-shop/mitnc)** 源码可用协议（Source-Available，非 OSI 开源协议）——对非排除方的个人、研究者与开发者授予 MIT 风格的自由使用、修改、分发与商用权限，同时明确排除 Anthropic, PBC 及其关联方与 Claude 相关抓取/训练/评估管道。
-  - **纯文本源码补丁集**（`patches/build51_3/*.patch` 及归档 `patches/build50/*.patch`）：作为对应上游开源仓库的衍生源码补丁，每份 `.patch` 严格保留各自上游的原始 SPDX 许可证（`BSD-2-Clause-Patent` / `MIT`，详见 [`patches/build51_3/LICENSE.md`](./patches/build51_3/LICENSE.md)），确保社区开发者可按上游条款干净合入与本地构建。
-- **Zero proprietary binaries / 零闭源二进制分发**：This repository contains **only** pure-text documentation, templates, Python 3 standard-library scripts, and pure UTF-8 unified source patches (`patches/build51_3/*.patch`, `0` binary hunks). It does **not** host, bundle, or link to Apple IPSW/OS images, prebuilt `boot.img`/`kernel.macho`/`.trustcache`/Data seeds, or OPPO/Qualcomm proprietary firmware.（同时因 `qcom_iris` 源码为 `GPL-2.0-only`，禁止公开再分发链接后的组合内核镜像，仅限个人本机构建使用。）
-- **Scope / 仓库范围**：本仓库发布的是 **Build #51.3 纯文本源码补丁集 + 刷机 Skill 与零依赖安全工具链**（用于从源码复现构建并安全完成备份、`p17` 双系统部署、5 秒原子升级与 1 分钟回滚）；装机所需的 `./local-ipados27-kit` 或 `./esp-update` 需由用户基于本仓库补丁集、官方 Apple IPSW、上述上游开源项目源码及本机提取的固件在本地自行构建。
+  - **纯文本源码补丁集**（`patches/build51_7/*.patch` 及归档 `patches/build51_3/*.patch`、`patches/build50/*.patch`）：作为对应上游开源仓库的衍生源码补丁，每份 `.patch` 严格保留各自上游的原始 SPDX 许可证（`BSD-2-Clause-Patent` / `MIT`，详见 [`patches/build51_7/LICENSE.md`](./patches/build51_7/LICENSE.md)），确保社区开发者可按上游条款干净合入与本地构建。
+- **Zero proprietary binaries / 零闭源二进制分发**：This repository contains **only** pure-text documentation, templates, Python 3 standard-library scripts, and pure UTF-8 unified source patches (`patches/build51_7/*.patch`, `0` binary hunks). It does **not** host, bundle, or link to Apple IPSW/OS images, prebuilt `boot.img`/`kernel.macho`/`.trustcache`/Data seeds, or OPPO/Qualcomm proprietary firmware.（同时因 `qcom_iris` 源码为 `GPL-2.0-only`，禁止公开再分发链接后的组合内核镜像，仅限个人本机构建使用。）
+- **Scope / 仓库范围**：本仓库发布的是 **Build #51.7 纯文本源码补丁集 + 刷机 Skill 与零依赖安全工具链**（用于从源码复现构建并安全完成备份、`p17` 双系统部署、5 秒原子升级与 1 分钟回滚）；装机所需的 `./local-ipados27-kit` 或 `./esp-update` 需由用户基于本仓库补丁集、官方 Apple IPSW、上述上游开源项目源码及本机提取的固件在本地自行构建。
 - **BYO-IPSW & local extraction / 自备 IPSW 与本机提取**：Users must source official Apple IPSW assets directly from Apple and extract hardware firmware exclusively from their own rooted OPD2515 device.
 - **Unique per-device identity / 每机独立硬件身份**：Every device receives a freshly generated, cryptographically random 64-byte `DRID v2` `IDENTITY.BIN` (`secrets.token_bytes`). Never reuse or share `IDENTITY.BIN` files across devices.
 

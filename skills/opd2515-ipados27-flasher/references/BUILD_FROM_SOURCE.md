@@ -1,18 +1,18 @@
-# Build #51.3 (`b51_3-a6f551bb`) From Source — OPPO Pad Mini (OPD2515) iPadOS 27.0.1 (`24A446`)
+# Build #51.7 (`b51_7-39367ec1`) From Source — OPPO Pad Mini (OPD2515) iPadOS 27.0.1 (`24A446`)
 
-Reproduce our exact live-verified **Build #51.3 (`b51_3-a6f551bb`)** kernel, drivers, `NativeAdrenoMetal.bundle`, and `p17` upgrade kit locally from pure-text source patches — with **zero Apple, OPPO, or Qualcomm binaries stored in this repository**. (The superseded Build #50 `b50-e062734a` patchset remains archived under `patches/build50/`.)
+Reproduce our exact live-verified **Build #51.7 (`b51_7-39367ec1`)** kernel, drivers, `NativeAdrenoMetal.bundle`, and `p17` upgrade kit locally from pure-text source patches — with **zero Apple, OPPO, or Qualcomm binaries stored in this repository**. (Superseded `Build #51.3` `b51_3-a6f551bb` and `Build #50` `b50-e062734a` patchsets remain archived under `patches/build51_3/` and `patches/build50/`.)
 
 > **Compliance & Separation of Inputs**:
-> 1. **Pure-Text Patchset (`patches/build51_3/`)**: 6 UTF-8 unified patches (`0` binary hunks), retaining each upstream repository's SPDX license (`BSD-2-Clause-Patent` / `MIT`; see [`patches/build51_3/LICENSE.md`](../../../patches/build51_3/LICENSE.md)).
+> 1. **Pure-Text Patchset (`patches/build51_7/`)**: 6 UTF-8 unified patches (`0` binary hunks), retaining each upstream repository's SPDX license (`BSD-2-Clause-Patent` / `MIT`; see [`patches/build51_7/LICENSE.md`](../../../patches/build51_7/LICENSE.md)).
 > 2. **Official Apple IPSW (BYO-IPSW)**: Download iPadOS 27.0.1 (`24A446`, `iPad17,3` / `J820AP`) directly from Apple on your own build host.
 > 3. **Own-Device Hardware Firmware**: Extract GPU, Wi-Fi BDF, Iris 4 video decode, and factory-calibrated ADSP sensor registry blobs strictly read-only from your own rooted OPPO Pad Mini (`OPD2515` / `OP6548L1`) via [`extract_vendor_fw.py`](../scripts/extract_vendor_fw.py).
 > 4. **Local Personal Build Only**: Because linked kernel images incorporate `GPL-2.0-only` Qualcomm Iris driver code and Apple `24A446` prelink inputs, keep locally built `boot.img` / `kernel.macho` / `.gpuaddon` / `.trustcache` strictly for personal use on your own device and **never redistribute** them.
 
 ---
 
-## 1. Pinned Upstream Base Commits & Patchset (`patches/build51_3/`)
+## 1. Pinned Upstream Base Commits & Patchset (`patches/build51_7/`)
 
-All 6 patches in [`patches/build51_3/manifest.json`](../../../patches/build51_3/manifest.json) are pinned to exact 40-character upstream base commits:
+All 6 patches in [`patches/build51_7/manifest.json`](../../../patches/build51_7/manifest.json) are pinned to exact 40-character upstream base commits:
 
 | # | Patch File | Upstream Repository | Pinned Base Commit | Target Path in Workspace | Upstream License |
 |---|---|---|---|---|---|
@@ -23,10 +23,10 @@ All 6 patches in [`patches/build51_3/manifest.json`](../../../patches/build51_3/
 | 5 | `software-aes.patch` | `https://github.com/UniXNU/SoftwareAES.git` | `e060206f9128b40569edf12b46991828fa4633d3` | `work/UniXNU/drivers/SoftwareAES` | `BSD-2-Clause-Patent` |
 | 6 | `xnu-prelink.patch` | `https://github.com/GuangYiDing/XnuPrelink.git` | `13de59f8d644a3748385f6f0757e0cb9cf4ba52f` | `work/UniXNU/kits/XnuPrelink` | `BSD-2-Clause-Patent` |
 
-What each patch carries for Build #51.3:
-- **`opd2515-release.patch`**: `board/opd2515/board.toml` (`ipados-27.0.1-24A446` overrides, `text_fixups`, `kernel_args`), `opd2515_ipados27_defconfig`, `patches/xnu-ipados27/*`, `patches/xnu/{0009,0041,0042,0053,0054,0070..0086}` (upstream UFS parallel/coherent/AH8 + dev-assertion strip), OPD2515 kernel drivers (Display/DPU/OLED sleep-wake + 2.0 ms ALS wake, GPU DCVS OPP 13 `975 MHz` boot floor + 3.4× 195 MHz cold-wake/fast-ramp fix + 200 ms idle floor + 40/240 ms split IFPC + `SurfaceGenTable`, unthrottled charging thermal balance aligned to `43°C`, 4.0 s momentum scroll & 28–120 Hz `fastSwap`, GT9966 19 MHz / 17.1 MHz SPI + ~170 ms anti-touch baseline self-healing + `smoothLevel=1`, single-pass 4-strip SWAR-CCM 30 fps kernel ISP + Virtual UVC + DW9800W VCM AF, Wi-Fi/AWDL/BT/Audio/Buttons/Sensors, `Opd2515BootPolicy.c`), `opd-debugd`, `OPDControl.ipa` source, and host ASan/UBSan unit tests (`touch_host_test` 22/22, `touch_eval_bench` 24/24, `power_host_test`).
+What each patch carries for Build #51.7:
+- **`opd2515-release.patch`**: `board/opd2515/board.toml` (`ipados-27.0.1-24A446` overrides, `text_fixups`, `kernel_args`), `opd2515_ipados27_defconfig`, `patches/xnu-ipados27/*`, `patches/xnu/{0009,0041,0042,0053,0054,0070..0086}` (upstream UFS parallel/coherent/AH8 + dev-assertion strip), OPD2515 kernel drivers: Display/DPU/OLED sleep-wake + 2.0 ms ALS wake, GPU DCVS OPP 13 `975 MHz` boot floor + 3.4× 195 MHz cold-wake/fast-ramp fix + 200 ms idle floor + 40/240 ms split IFPC + `SurfaceGenTable`, unthrottled charging thermal balance (`43°C`), 4.0 s momentum scroll & 28–120 Hz `fastSwap`, GT9966 19 MHz / 17.1 MHz SPI + ~170 ms anti-touch baseline self-healing + HBP rank-1 OLED beat CMR + `smoothLevel=1`, `IrisSession`/`VtHost` YouTube AV1 seamless playback fix (no mid-video auto-skip), single-pass 4-strip SWAR-CCM 30 fps kernel ISP + Virtual UVC 30 fps pacing fix + DW9800W 11-step directional CDAF & oneshot-to-CAF auto-resume + Rear SC1320CS fine-gain `0x3e07` register fix (`0x3e06=0x00`) + damped 50 Hz anti-banding AE (`10 ms` quantization + 15% band hysteresis), Wi-Fi/AWDL/BT/Audio/Buttons/Sensors, `Opd2515BootPolicy.c`, `opd-debugd`, `OPDControl.ipa` source, and 64/64 ASan/UBSan host unit tests (`camera_host_test` 20/20, `touch_host_test` 23/23, `touch_eval_bench` 24/24, `power_host_test`).
 - **`unixnu.patch`**: iPadOS 27 `scripts/appsync/{BacklightMode.m,appinst.m,build.py}`, `scripts/unixnu/devicetree.py`, `patches/xnu-12377/native-4k-shared-region-slide.patch`, `tests/macos/test_software_aes_selectors.py`, and 6 Mesa Turnip patches (A8xx disjoint tile cull, autotune GMEM small MSAA transient, Darwin BO cache VA & unlocked evict, lazy pipeline cache, surface lock waits, and Fix A no disk-cache echo on load, registered in `scripts/data/adreno-compiler-inputs.json`).
-- **`adreno-metal.patch`**: Render-server (`backboardd`) dedicated dual-core async Vulkan encode thread (inline encode kept for non-render-server apps), iPadOS desktop wallpaper fix (`METAL2VULKAN_HONEST_SAMPLES=0` on `!TARGET_OS_OSX`, preserving `supportsTextureSampleCount:4`), default `CI_ENABLE_MPS=0` on iPadOS (69.3× faster `CIBoxBlur`), `0101-runtime-surface-lock-waits-and-write-access.patch`, `nmb-cache-publish` exponential backoff, single-ring `waitUntilScheduled` fast path, `WeatherXr10Format.h`, and `OpdCameraBuiltInShim.h`.
+- **`adreno-metal.patch`**: Render-server (`backboardd`) dedicated dual-core async Vulkan encode thread (inline encode kept for non-render-server apps), iPadOS desktop wallpaper fix (`METAL2VULKAN_HONEST_SAMPLES=0` on `!TARGET_OS_OSX`, preserving `supportsTextureSampleCount:4`), default `CI_ENABLE_MPS=0` on iPadOS (69.3× faster `CIBoxBlur`), `0101-runtime-surface-lock-waits-and-write-access.patch`, `nmb-cache-publish` exponential backoff, single-ring `waitUntilScheduled` fast path, `WeatherXr10Format.h`, and `OpdCameraBuiltInShim.h` (blocking no-ANE Espresso/Vision/ANODv5 neural burn in `cameracaptured`: `88.4°C -> 37.6°C`).
 - **`gop-framebuffer.patch`**: `NativeLatchSchedule.h` & `NativeLegacyDisplay.cpp` (`120 Hz` latch scheduling, swap/display-watch pacing, OLED wake-flash defer-to-CoreBrightness).
 - **`software-aes.patch`**: `NativeAES.cpp` (`24A446` FairPlay UID1 selector coverage & ARMv8 crypto updates).
 - **`xnu-prelink.patch`**: `fileset_layout.py` & `24A446` OPD2515 fileset symbol fixtures.
@@ -60,7 +60,7 @@ What each patch carries for Build #51.3:
 Run from the root of this `opd2515-ipados27-flasher` repository using [`apply_build50_patches.py`](../scripts/apply_build50_patches.py) (stdlib-only, Python 3.9+):
 
 ```bash
-# 1a. Offline integrity + zero-binary verification of all 6 patches in patches/build51_3/ (default)
+# 1a. Offline integrity + zero-binary verification of all 6 patches in patches/build51_7/ (default)
 python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py --verify-only --json
 
 # 1b. If you ALREADY have a clean pinned checkout at <dir>, dry-run check without modifying files:
@@ -273,4 +273,4 @@ With `usbcon=1` active, connect a data USB-C cable to your Mac and open the CDC-
 | `gpu agx` | `SurfaceGenTable` active with zero global alias wipes (`aliasZ` clean) and healthy AGX submit/wait counts. |
 | `thermal gov` | `profile=bal`, NTC `ntc=1`, `<= 39.9°C` stays uncapped (`eff=d0:23/3322MHz d1:20/3437MHz`, `pressure=0`), `>= 44°C` throttles cleanly. |
 | `touch perf` | GT9966 `17.1 MHz` (`19 MHz` cap) SPI active (`spi_us ~ 1.7 ms`), `tear=0`, anti-touch boot-grip dead zones self-heal in ~170 ms and unlock `fast > 0`. |
-| `uvc` | Single-pass 4-strip SWAR-CCM kernel ISP (`isp=...us/4t (avg=..., max=...)`), smooth 30 fps preview cadence and near-zero drops. |
+| `uvc` / `cam status` | Single-pass 4-strip SWAR-CCM kernel ISP (`isp=...us/4t`), steady 30 fps preview cadence, 50 Hz quantized exposure (`960/1920/2880` Rear / `750/1500/2250` Front) with smooth `0x3e07` fine gain and Rear CDAF lock (`dac=290..820`). |

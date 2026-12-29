@@ -1928,27 +1928,28 @@ class TestApplyBuild50Patches(unittest.TestCase):
             rc = apply_b50.main(argv)
         return rc, json.loads(buf.getvalue())
 
-    def test_verify_only_real_build51_3_and_build50_manifests(self):
-        # Default manifest is Build #51.3 (`patches/build51_3/manifest.json`)
+    def test_verify_only_real_build51_7_and_archived_manifests(self):
+        # Default manifest is Build #51.7 (`patches/build51_7/manifest.json`)
         rc, res = self._run_main_json(["--verify-only", "--json"])
         self.assertEqual(rc, apply_b50.EXIT_OK, res)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["build_id"], "b51_3-a6f551bb")
+        self.assertEqual(res["build_id"], "b51_7-39367ec1")
         self.assertEqual(len(res["patches"]), 6)
         for rec in res["patches"]:
             self.assertTrue(rec["verified"], rec)
             self.assertEqual(rec["actual_sha256"], rec["expected_sha256"])
 
-        # Archived Build #50 manifest remains explicitly verifiable via --manifest
-        b50_manifest = REPO_ROOT / "patches" / "build50" / "manifest.json"
-        rc50, res50 = self._run_main_json(["--manifest", str(b50_manifest), "--verify-only", "--json"])
-        self.assertEqual(rc50, apply_b50.EXIT_OK, res50)
-        self.assertTrue(res50["ok"])
-        self.assertEqual(res50["build_id"], "b50-e062734a")
-        self.assertEqual(len(res50["patches"]), 6)
-        for rec in res50["patches"]:
-            self.assertTrue(rec["verified"], rec)
-            self.assertEqual(rec["actual_sha256"], rec["expected_sha256"])
+        # Archived Build #51.3 and Build #50 manifests remain explicitly verifiable via --manifest
+        for rel_dir, expected_id in (("build51_3", "b51_3-a6f551bb"), ("build50", "b50-e062734a")):
+            arch_manifest = REPO_ROOT / "patches" / rel_dir / "manifest.json"
+            rc_a, res_a = self._run_main_json(["--manifest", str(arch_manifest), "--verify-only", "--json"])
+            self.assertEqual(rc_a, apply_b50.EXIT_OK, res_a)
+            self.assertTrue(res_a["ok"])
+            self.assertEqual(res_a["build_id"], expected_id)
+            self.assertEqual(len(res_a["patches"]), 6)
+            for rec in res_a["patches"]:
+                self.assertTrue(rec["verified"], rec)
+                self.assertEqual(rec["actual_sha256"], rec["expected_sha256"])
 
     def test_dry_run_and_apply_on_temp_git_repos(self):
         with tempfile.TemporaryDirectory() as td:
