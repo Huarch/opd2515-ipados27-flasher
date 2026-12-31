@@ -72,28 +72,28 @@
 
 ### 6. 全套传感器、电源按键、USB-C OTG 与无损双系统生态
 - **全套传感器与自动旋转**：接齐加速度计、陀螺仪、磁力计、环境光与方向传感器，修复横竖屏旋转震颤/卡死与自动亮度跳变过于敏感的问题；同步保留汇顶 GT9966 手写笔（OPPO Pencil 3）HID 通道。
-- **零按键双向双系统切换（Android ↔ iPadOS 27）、USB-C OTG、电源键与控制面板 / 内置应用商店**：**Build #62 新增 `0064` 内核 `efisp` 尾扇区受保护单块切换引擎与 Android 端配套切换脚本/APK/KernelSU 模块**，在原厂 `BDS.efi` 下无需按任何物理键即可从 iPadOS（`OPDControl` / `usbcon reboot android`）与 Android 一键互相重启切换；同步在 `OPDControl` 中接通 **USB-C OTG 主机模式**、扬声器音效（标准原声 / 温暖人声）、ProMotion 动态刷新率、真原彩、性能档位切换以及**内置应用商店（9 个预设软件源，支持 AltStore / SideStore / ESign / GitHub Releases 格式，默认开启 8 个源 + 可选大型聚合源，支持按源筛选与一键安装 IPA）**；修复长按电源键呼出关机菜单、升级 `InstallCoordination` 原生 IPA 安装器，以及本仓库这套零依赖防变砖双系统刷机 Skill。
+- **零按键双向双系统切换（Android ↔ iPadOS 27）、USB-C OTG、电源键与控制面板 / 内置应用商店**：**Build #62 新增 `0064` 内核 `efisp` 尾扇区受保护单块切换引擎与 Android 端配套切换脚本/APK/KernelSU 模块**，在原厂 `BDS.efi` 下无需按任何物理键即可从 iPadOS（`OPDControl` / `usbcon reboot android`）与 Android 一键互相重启切换；同步在 `OPDControl` 中接通 **USB-C OTG 主机模式**、扬声器音效（标准原声 / 温暖人声）、ProMotion 动态刷新率、真原彩、性能档位切换以及**内置应用商店（9 个预设软件源，支持 AltStore / SideStore / ESign / GitHub Releases 格式，默认开启 8 个源 + 可选大型聚合源，支持按源筛选与一键安装 IPA）**；**Build #70 进一步在 `UniXNUAppSync` / `libunixnu-ldid` 中为未签名的 Telegram / TrollStore / GitHub Releases IPA 自动按 `CFBundleIdentifier` 补全缺失的 `application-identifier`（保留原权限并 4K 重签，根治 `MIInstallerErrorDomain Code=63`），并在 `OPDControl` 接收外部 `.ipa` 分享时自动关闭已打开的模态页与规范编码特殊文件名**；修复长按电源键呼出关机菜单、升级 `InstallCoordination` 原生 IPA 安装器，以及本仓库这套零依赖防变砖双系统刷机 Skill。
 
 ---
 
-## 从源码复现 Build #69 优化内核 / Build #69 Pure-Source Patchset
+## 从源码复现 Build #70 优化内核 / Build #70 Pure-Source Patchset
 
-本仓库现已完整导出经过实机验证（静置 **`1.17%` CPU / `36.4°C` / `0` 崩溃**）的 **Build #69（`b69`）纯文本源码补丁集**（[`patches/build69/`](./patches/build69/)，共 **10 份** UTF-8 unified diff，**0 二进制补丁块、0 Apple/OPPO 闭源资产**；旧版 Build #51.7、Build #51.3 与 Build #50 补丁集同步归档于 [`patches/build51_7/`](./patches/build51_7/)、[`patches/build51_3/`](./patches/build51_3/) 与 [`patches/build50/`](./patches/build50/)）以及零依赖补丁验证/拉取/原子应用脚本 [`apply_build50_patches.py`](./skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py)（默认指向 `patches/build69/manifest.json`）。只要你自备官方 Apple iPadOS 27.0.1（`24A446`）IPSW 与自己已 Root 的 OPD2515 平板固件，即可在本地 Apple Silicon Mac 上 100% 复现上述全部 Build #69 底层优化：
+本仓库现已完整导出经过实机验证（静置 **`1.17%` CPU / `36.4°C` / `0` 崩溃**，实测 Telegram 分享未签名 `.ipa` 自动补全 `application-identifier` 直装启动）的 **Build #70（`b70`）纯文本源码补丁集**（[`patches/build70/`](./patches/build70/)，共 **10 份** UTF-8 unified diff，**0 二进制补丁块、0 Apple/OPPO 闭源资产**；旧版 Build #69、Build #51.7、Build #51.3 与 Build #50 补丁集同步归档于 [`patches/build69/`](./patches/build69/)、[`patches/build51_7/`](./patches/build51_7/)、[`patches/build51_3/`](./patches/build51_3/) 与 [`patches/build50/`](./patches/build50/)）以及零依赖补丁验证/拉取/原子应用脚本 [`apply_build50_patches.py`](./skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py)（默认指向 `patches/build70/manifest.json`）。只要你自备官方 Apple iPadOS 27.0.1（`24A446`）IPSW 与自己已 Root 的 OPD2515 平板固件，即可在本地 Apple Silicon Mac 上 100% 复现上述全部 Build #70 底层优化：
 
 ```bash
-# 1. 离线校验 patches/build69/ 下 10 份补丁的 SHA-256、UTF-8 与零二进制完整性
+# 1. 离线校验 patches/build70/ 下 10 份补丁的 SHA-256、UTF-8 与零二进制完整性
 python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py --verify-only --json
 
 # 2. 对已有上游锁定工作区执行只读预检（核对全部 10 个精确基线 commit + 组合 git apply --check）
 python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py \
-  --workspace ./opd2515-build69 --dry-run --json
+  --workspace ./opd2515-build70 --dry-run --json
 
-# 3. 全新目录一键克隆全部锁定上游仓库 + 子模块，并原子化通过预检后打上全部 Build #69 补丁
+# 3. 全新目录一键克隆全部锁定上游仓库 + 子模块，并原子化通过预检后打上全部 Build #70 补丁
 python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py \
-  --workspace ./opd2515-build69 --clone --apply --json
+  --workspace ./opd2515-build70 --clone --apply --json
 ```
 
-完整 6 步本地编译、4K 签名、打包与 `gpuprobe=215` / `usbcon` 避坑指南，请阅读 **[BUILD_FROM_SOURCE.md](./skills/opd2515-ipados27-flasher/references/BUILD_FROM_SOURCE.md)**，补丁清单与上游许可证见 **[patches/build69/manifest.json](./patches/build69/manifest.json)** 与 **[patches/build69/LICENSE.md](./patches/build69/LICENSE.md)**（如需旧版，可附加 `--manifest patches/build51_7/manifest.json`、`--manifest patches/build51_3/manifest.json` 或 `--manifest patches/build50/manifest.json`）。
+完整 6 步本地编译、4K 签名、打包与 `gpuprobe=215` / `usbcon` 避坑指南，请阅读 **[BUILD_FROM_SOURCE.md](./skills/opd2515-ipados27-flasher/references/BUILD_FROM_SOURCE.md)**，补丁清单与上游许可证见 **[patches/build70/manifest.json](./patches/build70/manifest.json)** 与 **[patches/build70/LICENSE.md](./patches/build70/LICENSE.md)**（如需旧版，可附加 `--manifest patches/build69/manifest.json`、`--manifest patches/build51_7/manifest.json`、`--manifest patches/build51_3/manifest.json` 或 `--manifest patches/build50/manifest.json`）。
 
 ---
 
@@ -121,11 +121,11 @@ python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py \
 
 ## License, Copyright & Compliance / 许可协议、版权与合规声明
 
-- **License / 协议分离（[MITNC-1.0 — MIT + NO CLAUDE](LICENSE) 与上游补丁许可证 [patches/build69/LICENSE.md](./patches/build69/LICENSE.md)）**：
+- **License / 协议分离（[MITNC-1.0 — MIT + NO CLAUDE](LICENSE) 与上游补丁许可证 [patches/build70/LICENSE.md](./patches/build70/LICENSE.md)）**：
   - **本仓库原创刷机脚本、Agent Skill、单元测试与文档**（`skills/`、`tests/`、`README.md`）：采用 **[MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)](https://github.com/the-shop/mitnc)** 源码可用协议（Source-Available，非 OSI 开源协议）——对非排除方的个人、研究者与开发者授予 MIT 风格的自由使用、修改、分发与商用权限，同时明确排除 Anthropic, PBC 及其关联方与 Claude 相关抓取/训练/评估管道。
-  - **纯文本源码补丁集**（`patches/build69/*.patch` 及归档 `patches/build51_7/*.patch`、`patches/build51_3/*.patch`、`patches/build50/*.patch`）：作为对应上游开源仓库的衍生源码补丁，每份 `.patch` 严格保留各自上游的原始 SPDX 许可证（`BSD-2-Clause-Patent` / `MIT`，详见 [`patches/build69/LICENSE.md`](./patches/build69/LICENSE.md)），确保社区开发者可按上游条款干净合入与本地构建。
-- **Zero proprietary binaries / 零闭源二进制分发**：This repository contains **only** pure-text documentation, templates, Python 3 standard-library scripts, and pure UTF-8 unified source patches (`patches/build69/*.patch`, `0` binary hunks). It does **not** host, bundle, or link to Apple IPSW/OS images, prebuilt `boot.img`/`kernel.macho`/`.trustcache`/Data seeds, or OPPO/Qualcomm proprietary firmware.（同时因 `qcom_iris` 源码为 `GPL-2.0-only`，禁止公开再分发链接后的组合内核镜像，仅限个人本机构建使用。）
-- **Scope / 仓库范围**：本仓库发布的是 **Build #69 纯文本源码补丁集 + 刷机 Skill 与零依赖安全工具链**（用于从源码复现构建并安全完成备份、`p17` 双系统部署、5 秒原子升级与 1 分钟回滚）；装机所需的 `./local-ipados27-kit` 或 `./esp-update` 需由用户基于本仓库补丁集、官方 Apple IPSW、上述上游开源项目源码及本机提取的固件在本地自行构建。
+  - **纯文本源码补丁集**（`patches/build70/*.patch` 及归档 `patches/build69/*.patch`、`patches/build51_7/*.patch`、`patches/build51_3/*.patch`、`patches/build50/*.patch`）：作为对应上游开源仓库的衍生源码补丁，每份 `.patch` 严格保留各自上游的原始 SPDX 许可证（`BSD-2-Clause-Patent` / `MIT`，详见 [`patches/build70/LICENSE.md`](./patches/build70/LICENSE.md)），确保社区开发者可按上游条款干净合入与本地构建。
+- **Zero proprietary binaries / 零闭源二进制分发**：This repository contains **only** pure-text documentation, templates, Python 3 standard-library scripts, and pure UTF-8 unified source patches (`patches/build70/*.patch`, `0` binary hunks). It does **not** host, bundle, or link to Apple IPSW/OS images, prebuilt `boot.img`/`kernel.macho`/`.trustcache`/Data seeds, or OPPO/Qualcomm proprietary firmware.（同时因 `qcom_iris` 源码为 `GPL-2.0-only`，禁止公开再分发链接后的组合内核镜像，仅限个人本机构建使用。）
+- **Scope / 仓库范围**：本仓库发布的是 **Build #70 纯文本源码补丁集 + 刷机 Skill 与零依赖安全工具链**（用于从源码复现构建并安全完成备份、`p17` 双系统部署、5 秒原子升级与 1 分钟回滚）；装机所需的 `./local-ipados27-kit` 或 `./esp-update` 需由用户基于本仓库补丁集、官方 Apple IPSW、上述上游开源项目源码及本机提取的固件在本地自行构建。
 - **BYO-IPSW & local extraction / 自备 IPSW 与本机提取**：Users must source official Apple IPSW assets directly from Apple and extract hardware firmware exclusively from their own rooted OPD2515 device.
 - **Unique per-device identity / 每机独立硬件身份**：Every device receives a freshly generated, cryptographically random 64-byte `DRID v2` `IDENTITY.BIN` (`secrets.token_bytes`). Never reuse or share `IDENTITY.BIN` files across devices.
 
@@ -173,7 +173,7 @@ Copy `skills/opd2515-ipados27-flasher/` into your agent's skills directory:
 
 ## Five Workflows / 五大核心工作流
 
-All 10 scripts use Python 3 stdlib only (`0` third-party deps) and support `--dry-run`, `--json`, (for ADB scripts) `--serial <adb-serial>`, and strict exit codes (`0` OK, `1` runtime/ADB error, `2` usage/input error, `3` safety-gate refusal, `4` integrity verification failure). For building Build #69 from source before flashing, see [从源码复现 Build #69 优化内核](#从源码复现-build-69-优化内核--build-69-pure-source-patchset) and [BUILD_FROM_SOURCE.md](./skills/opd2515-ipados27-flasher/references/BUILD_FROM_SOURCE.md).
+All 10 scripts use Python 3 stdlib only (`0` third-party deps) and support `--dry-run`, `--json`, (for ADB scripts) `--serial <adb-serial>`, and strict exit codes (`0` OK, `1` runtime/ADB error, `2` usage/input error, `3` safety-gate refusal, `4` integrity verification failure). For building Build #70 from source before flashing, see [从源码复现 Build #70 优化内核](#从源码复现-build-70-优化内核--build-70-pure-source-patchset) and [BUILD_FROM_SOURCE.md](./skills/opd2515-ipados27-flasher/references/BUILD_FROM_SOURCE.md).
 
 ### 0. Local Asset Extraction & Kit Staging (0→1) / 本地资产提取与刷机包准备
 

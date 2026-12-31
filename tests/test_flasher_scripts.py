@@ -1928,29 +1928,30 @@ class TestApplyBuild50Patches(unittest.TestCase):
             rc = apply_b50.main(argv)
         return rc, json.loads(buf.getvalue())
 
-    def test_verify_only_real_build69_and_archived_manifests(self):
-        # Default manifest is Build #69 (`patches/build69/manifest.json`, 10 pure-text patches)
+    def test_verify_only_real_build70_and_archived_manifests(self):
+        # Default manifest is Build #70 (`patches/build70/manifest.json`, 10 pure-text patches)
         rc, res = self._run_main_json(["--verify-only", "--json"])
         self.assertEqual(rc, apply_b50.EXIT_OK, res)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["build_id"], "b69")
+        self.assertEqual(res["build_id"], "b70")
         self.assertEqual(len(res["patches"]), 10)
         for rec in res["patches"]:
             self.assertTrue(rec["verified"], rec)
             self.assertEqual(rec["actual_sha256"], rec["expected_sha256"])
 
-        # Archived Build #51.7, #51.3, and #50 manifests remain explicitly verifiable via --manifest
-        for rel_dir, expected_id in (
-            ("build51_7", "b51_7-39367ec1"),
-            ("build51_3", "b51_3-a6f551bb"),
-            ("build50", "b50-e062734a"),
+        # Archived Build #69, #51.7, #51.3, and #50 manifests remain explicitly verifiable via --manifest
+        for rel_dir, expected_id, expected_count in (
+            ("build69", "b69", 10),
+            ("build51_7", "b51_7-39367ec1", 6),
+            ("build51_3", "b51_3-a6f551bb", 6),
+            ("build50", "b50-e062734a", 6),
         ):
             arch_manifest = REPO_ROOT / "patches" / rel_dir / "manifest.json"
             rc_a, res_a = self._run_main_json(["--manifest", str(arch_manifest), "--verify-only", "--json"])
             self.assertEqual(rc_a, apply_b50.EXIT_OK, res_a)
             self.assertTrue(res_a["ok"])
             self.assertEqual(res_a["build_id"], expected_id)
-            self.assertEqual(len(res_a["patches"]), 6)
+            self.assertEqual(len(res_a["patches"]), expected_count)
             for rec in res_a["patches"]:
                 self.assertTrue(rec["verified"], rec)
                 self.assertEqual(rec["actual_sha256"], rec["expected_sha256"])
