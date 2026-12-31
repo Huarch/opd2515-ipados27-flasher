@@ -108,6 +108,14 @@ def run_oneshot(ip: str, token: str, bin_path: pathlib.Path, args: list[str], ti
     )
 
 
+def finish_oneshot(res: dict) -> None:
+    if res.get("exit_code") == 0:
+        print("ok")
+        return
+    print(res, file=sys.stderr)
+    sys.exit(1)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="OPD2515 pure-software remote controller")
     ap.add_argument("--ip", default=None, help="Tablet LAN IP (or set OPD_IP)")
@@ -163,40 +171,56 @@ def main() -> None:
         r = run_oneshot(ip, token, bin_path, ["shot", remote, str(args.max)])
         if r.get("exit_code") != 0:
             sys.exit(f"shot failed: {r}")
-        d = debugd_req(ip, token, "/v1/fs/read?path=" + urllib.parse.quote(remote), timeout=20)
-        raw = base64.b64decode(d.get("data_b64") or d.get("data"))
-        out.write_bytes(raw)
+        try:
+            d = debugd_req(ip, token, "/v1/fs/read?path=" + urllib.parse.quote(remote), timeout=20)
+            b64_payload = d.get("data_b64") or d.get("data")
+            if not isinstance(b64_payload, str) or not b64_payload:
+                sys.exit(f"shot read failed: {d}")
+            raw = base64.b64decode(b64_payload)
+            out.write_bytes(raw)
+        finally:
+            try:
+                debugd_req(
+                    ip,
+                    token,
+                    "/v1/fs/rm",
+                    data=json.dumps({"path": remote}).encode("utf-8"),
+                    content_type="application/json",
+                    timeout=5,
+                )
+            except Exception:
+                pass
         print(f"saved {out} ({len(raw)} bytes, oneshot)")
     elif args.cmd == "tap":
         if ctrl_alive(ip, token):
             print(ctrl_req(ip, token, "/tap", {"x": args.x, "y": args.y, "ms": args.ms})[0])
         else:
             r = run_oneshot(ip, token, bin_path, ["tap", str(args.x), str(args.y), str(args.ms)])
-            print("ok" if r.get("exit_code") == 0 else r)
+            finish_oneshot(r)
     elif args.cmd == "swipe":
         if ctrl_alive(ip, token):
             print(ctrl_req(ip, token, "/swipe", {"x1": args.x1, "y1": args.y1, "x2": args.x2, "y2": args.y2, "ms": args.ms, "steps": args.steps})[0])
         else:
             r = run_oneshot(ip, token, bin_path, ["swipe", str(args.x1), str(args.y1), str(args.x2), str(args.y2), str(args.ms), str(args.steps)])
-            print("ok" if r.get("exit_code") == 0 else r)
+            finish_oneshot(r)
     elif args.cmd == "key":
         if ctrl_alive(ip, token):
             print(ctrl_req(ip, token, "/key", {"name": args.name, "ms": args.ms})[0])
         else:
             r = run_oneshot(ip, token, bin_path, ["key", args.name, str(args.ms)])
-            print("ok" if r.get("exit_code") == 0 else r)
+            finish_oneshot(r)
     elif args.cmd == "combo":
         if ctrl_alive(ip, token):
             print(ctrl_req(ip, token, "/combo", {"mod": args.mod, "key": args.key})[0])
         else:
             r = run_oneshot(ip, token, bin_path, ["combo", str(args.mod), args.key])
-            print("ok" if r.get("exit_code") == 0 else r)
+            finish_oneshot(r)
     elif args.cmd == "type":
         if ctrl_alive(ip, token):
             print(ctrl_req(ip, token, "/type", {"text": args.text})[0])
         else:
             r = run_oneshot(ip, token, bin_path, ["type", args.text])
-            print("ok" if r.get("exit_code") == 0 else r)
+            finish_oneshot(r)
     elif args.cmd == "status":
         print("debugd:", debugd_req(ip, token, "/v1/ping", timeout=4))
         print("fast_daemon:", ctrl_alive(ip, token))

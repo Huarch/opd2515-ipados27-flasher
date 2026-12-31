@@ -177,7 +177,7 @@ Once `runtime/` is generated:
      --identifier com.apple.BlueTool \
      --entitlements "<dir>/board/opd2515/tools/BlueTool.entitlements.plist" \
      /tmp/opd-bt-stage/sbin/BlueTool
-   BT_CDHASH="$(codesign -dvv /tmp/opd-bt-stage/sbin/BlueTool 2>&1 | awk -F= '/^CDHash=/{print $2}')"
+   BT_CDHASH="$(codesign -dvvv /tmp/opd-bt-stage/sbin/BlueTool 2>&1 | awk -F= '/^CDHash=/{print $2}')"
    python3 "<dir>/work/UniXNU/scripts/addon-add-dir.py" \
      "$RT/appsync-addon.bin" "$RT/appsync-addon.bin" sbin /tmp/opd-bt-stage/sbin
    python3 "<dir>/work/UniXNU/scripts/trust-append-module.py" \

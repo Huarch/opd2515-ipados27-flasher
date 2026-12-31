@@ -98,13 +98,15 @@ static void load_fw(void) {
     gIO = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
     gIOS = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface", RTLD_NOW);
     gIOMFB = dlopen("/System/Library/PrivateFrameworks/IOMobileFramebuffer.framework/IOMobileFramebuffer", RTLD_NOW);
-    fnDevCreate = (UserDevCreate_fn)dlsym(gIO, "IOHIDUserDeviceCreate");
-    fnDevReport = (UserDevHandleReport_fn)dlsym(gIO, "IOHIDUserDeviceHandleReport");
-    fnDevRegGet = (UserDevRegGetRep_fn)dlsym(gIO, "IOHIDUserDeviceRegisterGetReportCallback");
+    if (gIO) {
+        fnDevCreate = (UserDevCreate_fn)dlsym(gIO, "IOHIDUserDeviceCreate");
+        fnDevReport = (UserDevHandleReport_fn)dlsym(gIO, "IOHIDUserDeviceHandleReport");
+        fnDevRegGet = (UserDevRegGetRep_fn)dlsym(gIO, "IOHIDUserDeviceRegisterGetReportCallback");
+    }
 }
 
 static void ensure_touch(int waitMs) {
-    if (gTouchDev) return;
+    if (gTouchDev || !fnDevCreate) return;
     NSDictionary *props = @{
         @"ReportDescriptor": [NSData dataWithBytes:kTouchDesc length:sizeof(kTouchDesc)],
         @"Product": @"OPD2515 Virtual Touch",
@@ -119,11 +121,11 @@ static void ensure_touch(int waitMs) {
     };
     gTouchDev = fnDevCreate(kCFAllocatorDefault, (__bridge CFDictionaryRef)props);
     if (gTouchDev && fnDevRegGet) fnDevRegGet(gTouchDev, onTouchGetReport, NULL);
-    if (waitMs > 0) usleep((useconds_t)waitMs * 1000);
+    if (gTouchDev && waitMs > 0) usleep((useconds_t)waitMs * 1000);
 }
 
 static void ensure_consumer(int waitMs) {
-    if (gConsumerDev) return;
+    if (gConsumerDev || !fnDevCreate) return;
     NSDictionary *props = @{
         @"ReportDescriptor": [NSData dataWithBytes:kConsumerDesc length:sizeof(kConsumerDesc)],
         @"Product": @"OPD2515 Virtual Keys",
@@ -136,11 +138,11 @@ static void ensure_consumer(int waitMs) {
         @"ProductID": @(0x9998),
     };
     gConsumerDev = fnDevCreate(kCFAllocatorDefault, (__bridge CFDictionaryRef)props);
-    if (waitMs > 0) usleep((useconds_t)waitMs * 1000);
+    if (gConsumerDev && waitMs > 0) usleep((useconds_t)waitMs * 1000);
 }
 
 static void ensure_kbd(int waitMs) {
-    if (gKbdDev) return;
+    if (gKbdDev || !fnDevCreate) return;
     NSDictionary *props = @{
         @"ReportDescriptor": [NSData dataWithBytes:kKeyboardDesc length:sizeof(kKeyboardDesc)],
         @"Product": @"OPD2515 Virtual Keyboard",
@@ -153,12 +155,12 @@ static void ensure_kbd(int waitMs) {
         @"ProductID": @(0x9996),
     };
     gKbdDev = fnDevCreate(kCFAllocatorDefault, (__bridge CFDictionaryRef)props);
-    if (waitMs > 0) usleep((useconds_t)waitMs * 1000);
+    if (gKbdDev && waitMs > 0) usleep((useconds_t)waitMs * 1000);
 }
 
 // ---- Actions ----
 static void send_touch(float nx, float ny, BOOL down) {
-    if (!gTouchDev) return;
+    if (!gTouchDev || !fnDevReport) return;
     if (nx < 0) nx = 0; if (nx > 1) nx = 1;
     if (ny < 0) ny = 0; if (ny > 1) ny = 1;
     uint16_t ix = (uint16_t)(nx * 32767.0f);
@@ -191,7 +193,7 @@ static void do_swipe(float x1, float y1, float x2, float y2, int durMs, int step
 }
 
 static void do_consumer(uint16_t usage, int holdMs) {
-    if (!gConsumerDev) return;
+    if (!gConsumerDev || !fnDevReport) return;
     uint8_t down[3] = {1, (uint8_t)(usage & 0xFF), (uint8_t)(usage >> 8)};
     uint8_t up[3] = {1, 0, 0};
     fnDevReport(gConsumerDev, down, sizeof(down));
@@ -210,7 +212,7 @@ static uint16_t named_consumer_usage(const char *nm) {
 }
 
 static void send_kbd(uint8_t mod, uint8_t key, int holdMs) {
-    if (!gKbdDev) return;
+    if (!gKbdDev || !fnDevReport) return;
     uint8_t down[9] = {1, mod, 0, key, 0, 0, 0, 0, 0};
     uint8_t up[9] = {1, 0, 0, 0, 0, 0, 0, 0, 0};
     fnDevReport(gKbdDev, down, sizeof(down));
@@ -531,41 +533,46 @@ int main(int argc, char **argv) {
         }
         if (strcmp(cmd, "tap") == 0 && argc >= 4) {
             ensure_touch(1200);
+            if (!gTouchDev) { fprintf(stderr, "failed to create virtual touch device\n"); return 2; }
             do_tap(atof(argv[2]), atof(argv[3]), argc >= 5 ? atoi(argv[4]) : 60);
             usleep(300 * 1000);
-            CFRelease((CFTypeRef)gTouchDev);
+            if (gTouchDev) CFRelease((CFTypeRef)gTouchDev);
             return 0;
         }
         if (strcmp(cmd, "swipe") == 0 && argc >= 6) {
             ensure_touch(1200);
+            if (!gTouchDev) { fprintf(stderr, "failed to create virtual touch device\n"); return 2; }
             do_swipe(atof(argv[2]), atof(argv[3]), atof(argv[4]), atof(argv[5]),
                      argc >= 7 ? atoi(argv[6]) : 300, argc >= 8 ? atoi(argv[7]) : 16);
             usleep(350 * 1000);
-            CFRelease((CFTypeRef)gTouchDev);
+            if (gTouchDev) CFRelease((CFTypeRef)gTouchDev);
             return 0;
         }
         if (strcmp(cmd, "key") == 0 && argc >= 3) {
             ensure_consumer(1200);
+            if (!gConsumerDev) { fprintf(stderr, "failed to create virtual consumer device\n"); return 2; }
             do_consumer(named_consumer_usage(argv[2]), argc >= 4 ? atoi(argv[3]) : 80);
             usleep(350 * 1000);
-            CFRelease((CFTypeRef)gConsumerDev);
+            if (gConsumerDev) CFRelease((CFTypeRef)gConsumerDev);
             return 0;
         }
         if (strcmp(cmd, "combo") == 0 && argc >= 4) {
             ensure_kbd(1200);
+            if (!gKbdDev) { fprintf(stderr, "failed to create virtual keyboard device\n"); return 2; }
             send_kbd((uint8_t)strtoul(argv[2], NULL, 0), named_hid_key(argv[3]), 50);
             usleep(300 * 1000);
-            CFRelease((CFTypeRef)gKbdDev);
+            if (gKbdDev) CFRelease((CFTypeRef)gKbdDev);
             return 0;
         }
         if (strcmp(cmd, "type") == 0 && argc >= 3) {
             ensure_kbd(1200);
+            if (!gKbdDev) { fprintf(stderr, "failed to create virtual keyboard device\n"); return 2; }
             for (const char *p = argv[2]; *p; p++) {
                 uint8_t m = 0, k = 0;
                 if (ascii_to_hid(*p, &m, &k)) send_kbd(m, k, 20);
             }
             usleep(300 * 1000);
-            CFRelease((CFTypeRef)gKbdDev);
+            if (gKbdDev) CFRelease((CFTypeRef)gKbdDev);
             return 0;
         }
         if (strcmp(cmd, "serve") == 0) {

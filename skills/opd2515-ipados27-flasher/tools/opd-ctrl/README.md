@@ -42,4 +42,4 @@ python3 opdctl.py type "Hello"
 
 ## License
 
-MIT — same as the repository.
+MIT (standalone contributor tool; repository core scripts use MITNC-1.0).
