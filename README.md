@@ -72,7 +72,7 @@
 
 ### 6. 全套传感器、电源按键、USB-C OTG 与无损双系统生态
 - **全套传感器与自动旋转**：接齐加速度计、陀螺仪、磁力计、环境光与方向传感器，修复横竖屏旋转震颤/卡死与自动亮度跳变过于敏感的问题；同步保留汇顶 GT9966 手写笔（OPPO Pencil 3）HID 通道。
-- **零按键双向双系统切换（Android ↔ iPadOS 27）、USB-C OTG、电源键与控制面板**：**Build #62 新增 `0064` 内核 `efisp` 尾扇区受保护单块切换引擎与 Android 端配套切换脚本/APK/KernelSU 模块**，在原厂 `BDS.efi` 下无需按任何物理键即可从 iPadOS（`OPDControl` / `usbcon reboot android`）与 Android 一键互相重启切换；同步在 `OPDControl` 中接通 **USB-C OTG 主机模式**、扬声器音效（标准原声 / 温暖人声）、ProMotion 动态刷新率、真原彩与性能档位切换；修复长按电源键呼出关机菜单、升级 `InstallCoordination` 原生 IPA 安装器，以及本仓库这套零依赖防变砖双系统刷机 Skill。
+- **零按键双向双系统切换（Android ↔ iPadOS 27）、USB-C OTG、电源键与控制面板 / 内置应用商店**：**Build #62 新增 `0064` 内核 `efisp` 尾扇区受保护单块切换引擎与 Android 端配套切换脚本/APK/KernelSU 模块**，在原厂 `BDS.efi` 下无需按任何物理键即可从 iPadOS（`OPDControl` / `usbcon reboot android`）与 Android 一键互相重启切换；同步在 `OPDControl` 中接通 **USB-C OTG 主机模式**、扬声器音效（标准原声 / 温暖人声）、ProMotion 动态刷新率、真原彩、性能档位切换以及**内置应用商店（9 个预设软件源，支持 AltStore / SideStore / ESign / GitHub Releases 格式，默认开启 8 个源 + 可选大型聚合源，支持按源筛选与一键安装 IPA）**；修复长按电源键呼出关机菜单、升级 `InstallCoordination` 原生 IPA 安装器，以及本仓库这套零依赖防变砖双系统刷机 Skill。
 
 ---
 

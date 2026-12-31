@@ -16,8 +16,8 @@
       "description": "OPD2515 iPadOS 27 (24A446) kernel patches, drivers, tools, OPDControl, and host tests",
       "files_modified": 118,
       "files_added": 185,
-      "bytes": 6671027,
-      "sha256": "2bc8ad095a2f1587e32e657edcfb78af34fb11dc9a41c1d2c2c36ea18df1177d"
+      "bytes": 6740793,
+      "sha256": "0cd93a9c404c58b1bc83e3370faa6a54674cabb5b78b9c494748034d2a481f3e"
     },
     {
       "id": "unixnu",

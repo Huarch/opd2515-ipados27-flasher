@@ -128209,7 +128209,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/tests/opdcontrol_host_test.m
-@@ -0,0 +1,1342 @@
+@@ -0,0 +1,1603 @@
 +// SPDX-License-Identifier: MIT
 +// Real-source Mac host unit test for OPDControlClient.m + opd-debugd.m loopback/power/install-ipa logic.
 +// Compiles directly with tools/ios/OPDControl/OPDControlClient.m under ASan+UBSan (-Wall -Wextra -Werror).
@@ -129539,6 +129539,266 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
 +}
 +
++static void testMergedStoreConfigsParsersAndCache(void) {
++    // 1. All 9 default preset sources match expected definitions
++    NSArray<OPDStoreSourceConfig *> *defaults = OPDDefaultStoreSourceConfigs();
++    assert(defaults.count == 9);
++    NSArray<NSString *> *wantIDs = @[
++        @"doihot", @"qxnav", @"guoduo", @"hongguo_oss", @"owo",
++        @"nabzclan", @"wuxu", @"apptesters", @"ipahub",
++    ];
++    NSArray<NSString *> *wantNames = @[
++        @"玩机派中文", @"奇心中文源", @"果多红果iPad", @"红果独立版", @"OwO 开源源",
++        @"Sidelix 每日源", @"WuXu 工具/模拟器", @"AppTesters 每日源", @"IPA-Hub 50源聚合",
++    ];
++    NSArray<NSString *> *wantURLs = @[
++        @"https://app.doihot.com/appstore",
++        @"https://app.qxnav.com/appstore",
++        @"https://api.github.com/repos/81199000/GuoDuo/releases?per_page=5",
++        @"https://api.github.com/repos/OOIUa/hongguo-ios/releases?per_page=5",
++        @"https://raw.githubusercontent.com/OwO-Network/Repo/main/apps.json",
++        @"https://apps.nabzclan.vip/repos/altstore.php",
++        @"https://wuxu1.github.io/wuxu-complete-plus.json",
++        @"https://repo.apptesters.org/",
++        @"https://raw.githubusercontent.com/luxdercito/ipa-hub/main/source.json",
++    ];
++    for (NSUInteger i = 0; i < 9; ++i) {
++        OPDStoreSourceConfig *c = defaults[i];
++        assert([c.sourceID isEqualToString:wantIDs[i]]);
++        assert([c.name isEqualToString:wantNames[i]]);
++        assert([c.url isEqualToString:wantURLs[i]]);
++        assert(c.builtin == YES);
++        assert(c.isCN == (i < 5));
++        assert(c.enabled == (i < 8)); // ipahub disabled by default
++    }
++
++    // 2. First-launch auto-seed + seamless V1 -> V2 migration + toggle persistence + reset
++    NSString *suite = [NSString stringWithFormat:@"org.unixnu.opdcontrol.storev2.%d", getpid()];
++    NSUserDefaults *ud = [[NSUserDefaults alloc] initWithSuiteName:suite];
++    [ud removePersistentDomainForName:suite];
++
++    // Seed legacy V1 with 1 unique custom URL + 1 duplicate of doihot
++    OPDSaveSourceURLs(@[
++        @"https://app.doihot.com/appstore",
++        @"https://custom.example.org/apps.json",
++    ], ud);
++    NSArray<OPDStoreSourceConfig *> *migrated = OPDLoadStoreSourceConfigs(ud);
++    assert(migrated.count == 10);
++    assert([migrated[0].sourceID isEqualToString:@"doihot"]);
++    assert([migrated[8].sourceID isEqualToString:@"ipahub"] && migrated[8].enabled == NO);
++    assert(migrated[9].builtin == NO && migrated[9].enabled == YES && migrated[9].isCN == NO);
++    assert([migrated[9].url isEqualToString:@"https://custom.example.org/apps.json"]);
++    assert([migrated[9].name isEqualToString:@"custom.example.org"]);
++
++    // Toggle doihot OFF and ipahub ON, persist, reload
++    NSMutableArray<OPDStoreSourceConfig *> *edited = [NSMutableArray array];
++    for (OPDStoreSourceConfig *c in migrated) [edited addObject:[c copy]];
++    edited[0].enabled = NO;
++    edited[8].enabled = YES;
++    OPDSaveStoreSourceConfigs(edited, ud);
++
++    NSArray<OPDStoreSourceConfig *> *reloaded = OPDLoadStoreSourceConfigs(ud);
++    assert(reloaded.count == 10);
++    assert(reloaded[0].enabled == NO);
++    assert(reloaded[8].enabled == YES);
++
++    // Reset to defaults clears custom source and restores default enabled flags
++    NSArray<OPDStoreSourceConfig *> *reset = OPDResetStoreSourceConfigs(ud);
++    assert(reset.count == 9);
++    assert(reset[0].enabled == YES);
++    assert(reset[8].enabled == NO);
++    assert(OPDLoadStoreSourceConfigs(ud).count == 9);
++    [ud removePersistentDomainForName:suite];
++
++    // 3. GitHub Releases API JSON Array parsing
++    NSMutableString *longBody = [NSMutableString string];
++    for (int i = 0; i < 60; ++i) [longBody appendString:@"果多更新日志内容"];
++    NSArray *ghReleases = @[
++        @{
++            @"tag_name": @"v2.4",
++            @"name": @"GuoDuo 2.4",
++            @"published_at": @"2026-12-31T11:20:09Z",
++            @"body": longBody,
++            @"assets": @[
++                @{
++                    @"name": @"GuoDuo_2.4_unsigned.ipa",
++                    @"browser_download_url": @"https://github.com/81199000/GuoDuo/releases/download/v2.4/GuoDuo_2.4_unsigned.ipa",
++                    @"size": @45678901,
++                },
++                @{
++                    @"name": @"GuoDuo_2.4_dSYM.zip",
++                    @"browser_download_url": @"https://github.com/81199000/GuoDuo/releases/download/v2.4/GuoDuo_2.4_dSYM.zip",
++                    @"size": @12345,
++                },
++                @{
++                    @"name": @"UPPERCASE_BUILD.IPA",
++                    @"browser_download_url": @"https://github.com/81199000/GuoDuo/releases/download/v2.4/UPPERCASE_BUILD.IPA",
++                    @"size": @"1048576",
++                },
++            ],
++        },
++        @{
++            @"tag_name": @"v2.3",
++            @"assets": @[],
++        },
++    ];
++    OPDStoreSource *ghSrc = OPDParseStoreSourceJSON(ghReleases,
++                                                    @"https://api.github.com/repos/81199000/GuoDuo/releases?per_page=5",
++                                                    @"果多红果iPad");
++    assert(ghSrc != nil);
++    assert([ghSrc.name isEqualToString:@"果多红果iPad"]);
++    assert(ghSrc.apps.count == 2);
++    assert([ghSrc.apps[0].name isEqualToString:@"GuoDuo 2.4 unsigned"]);
++    assert([ghSrc.apps[0].version isEqualToString:@"v2.4"]);
++    assert([ghSrc.apps[0].versionDate isEqualToString:@"2026-12-31T11:20:09Z"]);
++    assert(ghSrc.apps[0].sizeBytes == 45678901LL);
++    assert(ghSrc.apps[0].localizedDescription.length > 0 && ghSrc.apps[0].localizedDescription.length <= 260);
++    assert([ghSrc.apps[1].name isEqualToString:@"UPPERCASE BUILD"]);
++    assert(ghSrc.apps[1].sizeBytes == 1048576LL);
++
++    // Invalid non-release arrays must be rejected
++    assert(OPDParseStoreSourceJSON(@[@"not", @"a", @"release"], @"https://bad.example/arr.json", nil) == nil);
++    assert(OPDParseStoreSourceJSON(@[@1, @2, @3], @"https://bad.example/arr.json", nil) == nil);
++
++    // 4. ESign / AppTesters / Feather lock, promo, string size & field fallbacks
++    NSDictionary *esignRepo = @{
++        @"name": @"奇心测试源",
++        @"apps": @[
++            @{
++                @"name": @"Locked String 1",
++                @"lock": @"1",
++                @"downloadURL": @"https://dl.example.com/locked1.ipa",
++            },
++            @{
++                @"name": @"Locked Number 1",
++                @"lock": @1,
++                @"downloadURL": @"https://dl.example.com/locked2.ipa",
++            },
++            @{
++                @"name": @"Locked Bool True",
++                @"lock": @YES,
++                @"downloadURL": @"https://dl.example.com/locked3.ipa",
++            },
++            @{
++                @"name": @"Locked String True",
++                @"lock": @"true",
++                @"downloadURL": @"https://dl.example.com/locked4.ipa",
++            },
++            @{
++                @"name": @"Promo UDID",
++                @"lock": @"0",
++                @"downloadURL": @"https://udid.example.net/cert.ipa",
++            },
++            @{
++                @"name": @"Promo Card",
++                @"lock": @"0",
++                @"downloadURL": @"https://card.example.net/download/vip",
++            },
++            @{
++                @"name": @"Promo HTML",
++                @"lock": @"0",
++                @"downloadURL": @"https://example.net/download/app.html",
++            },
++            @{
++                @"name": @"TrollStore TIPA",
++                @"lock": @"0",
++                @"downloadURL": @"https://example.net/pkg/tool.tipa",
++            },
++            @{
++                @"name": @"Web Landing Page",
++                @"lock": @"0",
++                @"downloadURL": @"https://ai.qxnav.com/",
++            },
++            @{
++                @"name": @"Turrit",
++                @"bundleID": @"com.turrit.chat",
++                @"version": @"1.5.9",
++                @"versionDate": @"2026-11-19T20:36:50+08:00",
++                @"versionDescription": @"通讯工具",
++                @"lock": @"0",
++                @"url": @"https://download.qxnav.com/?f=/20261119/Turrit_1.5.9.ipa",
++                @"icon": @"http://app.qxnav.com/uploads/turrit.jpg",
++                @"size": @"102760448",
++            },
++            @{
++                @"name": @"Direct Slash-D App",
++                @"bundleIdentifier": @"org.example.d",
++                @"versions": @[
++                    @{
++                        @"version": @"4.2",
++                        @"date": @"2026-12-01",
++                        @"downloadURL": @"https://files.example.org/d/998877",
++                        @"localizedDescription": @"Direct /d/ mirror",
++                        @"size": @(20 * 1024 * 1024),
++                    }
++                ],
++            },
++            @{
++                @"name": @"Direct Query DL App",
++                @"downloadURL": @"https://files.example.org/get?dl=1",
++            },
++        ],
++    };
++    OPDStoreSource *esSrc = OPDParseStoreSourceJSON(esignRepo, @"https://app.qxnav.com/appstore", @"奇心中文源");
++    assert(esSrc != nil);
++    assert([esSrc.name isEqualToString:@"奇心测试源"]);
++    assert(esSrc.apps.count == 3);
++
++    OPDStoreApp *t0 = esSrc.apps[0];
++    assert([t0.name isEqualToString:@"Turrit"]);
++    assert([t0.bundleIdentifier isEqualToString:@"com.turrit.chat"]);
++    assert([t0.iconURL isEqualToString:@"http://app.qxnav.com/uploads/turrit.jpg"]);
++    assert([t0.localizedDescription isEqualToString:@"通讯工具"]);
++    assert([t0.versionDate isEqualToString:@"2026-11-19T20:36:50+08:00"]);
++    assert(t0.sizeBytes == 102760448LL);
++
++    OPDStoreApp *t1 = esSrc.apps[1];
++    assert([t1.name isEqualToString:@"Direct Slash-D App"]);
++    assert([t1.version isEqualToString:@"4.2"]);
++    assert([t1.versionDate isEqualToString:@"2026-12-01"]);
++    assert(t1.sizeBytes == 20 * 1024 * 1024);
++
++    OPDStoreApp *t2 = esSrc.apps[2];
++    assert([t2.name isEqualToString:@"Direct Query DL App"]);
++
++    // 5. Disk Cache round-trip, corrupt JSON fallback, traversal safety & removal
++    NSString *cacheTmp = [NSTemporaryDirectory() stringByAppendingPathComponent:
++                          [NSString stringWithFormat:@"opd-store-cache-test-%d", getpid()]];
++    [[NSFileManager defaultManager] removeItemAtPath:cacheTmp error:nil];
++
++    esSrc.sourceID = @"qxnav";
++    esSrc.isCN = YES;
++    assert(OPDSaveCachedStoreSourceInDirectory(esSrc, @"qxnav", cacheTmp) == YES);
++    OPDStoreSource *loadedCache = OPDLoadCachedStoreSourceInDirectory(@"qxnav", cacheTmp);
++    assert(loadedCache != nil);
++    assert([loadedCache.sourceID isEqualToString:@"qxnav"]);
++    assert(loadedCache.isCN == YES);
++    assert(loadedCache.cachedAt > 1000.0);
++    assert(loadedCache.apps.count == 3);
++    assert([loadedCache.apps[0].name isEqualToString:@"Turrit"]);
++    assert([loadedCache.apps[0].bundleIdentifier isEqualToString:@"com.turrit.chat"]);
++    assert(loadedCache.apps[0].sizeBytes == 102760448LL);
++    assert(loadedCache.apps[0].isCN == YES);
++    assert([loadedCache.apps[0].sourceID isEqualToString:@"qxnav"]);
++
++    // Corrupt JSON returns nil cleanly
++    NSString *corruptPath = [cacheTmp stringByAppendingPathComponent:@"corrupt.json"];
++    assert([@"{not valid json" writeToFile:corruptPath atomically:YES encoding:NSUTF8StringEncoding error:nil]);
++    assert(OPDLoadCachedStoreSourceInDirectory(@"corrupt", cacheTmp) == nil);
++    assert(OPDLoadCachedStoreSourceInDirectory(@"missing_id", cacheTmp) == nil);
++
++    // Path-traversal ID stays safely inside cacheTmp
++    assert(OPDSaveCachedStoreSourceInDirectory(ghSrc, @"../escape", cacheTmp) == YES);
++    NSString *escapedOutside = [[cacheTmp stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"escape.json"];
++    assert(![[NSFileManager defaultManager] fileExistsAtPath:escapedOutside]);
++    assert(OPDLoadCachedStoreSourceInDirectory(@"../escape", cacheTmp) != nil);
++
++    // Removal
++    OPDRemoveCachedStoreSourceInDirectory(@"qxnav", cacheTmp);
++    assert(OPDLoadCachedStoreSourceInDirectory(@"qxnav", cacheTmp) == nil);
++    [[NSFileManager defaultManager] removeItemAtPath:cacheTmp error:nil];
++}
++
 +int main(void) {
 +    @autoreleasepool {
 +        testLoopbackSockaddr();
@@ -129547,8 +129807,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +        testSystemStatusItemsAndZeroJargon();
 +        testLoopbackTogglesAuthAndPosixFlags();
 +        testAltStoreAndITunesParsers();
++        testMergedStoreConfigsParsersAndCache();
 +        testIPAValidationAndMachOInspection();
-+        printf("PASS: opdcontrol_host_test (OPDControlClient.m + plain-language System Status & 1-tap toggles zero-jargon + loopback /v1/toggles POSIX flags & symlink guards + /v1/install-ipa strict auth + AltStore/iTunes parsers + ZIP/Mach-O + out/OPDControl.ipa ASan+UBSan 100%% OK)\n");
++        printf("PASS: opdcontrol_host_test (OPDControlClient.m + 9 merged store presets & V1->V2 migration + GitHub/ESign/AltStore parsers + disk cache + plain-language System Status & zero-jargon + loopback /v1/toggles + /v1/install-ipa + ZIP/Mach-O + out/OPDControl.ipa ASan+UBSan 100%% OK)\n");
 +    }
 +    return 0;
 +}
@@ -141016,7 +141277,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/tools/ios/OPDControl/OPDControlClient.h
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,233 @@
 +// SPDX-License-Identifier: MIT
 +// Loopback-only HTTP/JSON client talking to opd-debugd on http://127.0.0.1:2727,
 +// plus AltStore/SideStore JSON source parsing, iTunes catalog search, and streaming IPA install.
@@ -141108,24 +141369,41 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +@property (nonatomic, copy) NSArray<OPDSystemStatusItem *> *systemStatusItems;
 +@end
 +
++@interface OPDStoreSourceConfig : NSObject <NSCopying>
++@property (nonatomic, copy) NSString *sourceID;
++@property (nonatomic, copy) NSString *name;
++@property (nonatomic, copy) NSString *url;
++@property (nonatomic, assign) BOOL enabled;
++@property (nonatomic, assign) BOOL builtin;
++@property (nonatomic, assign) BOOL isCN;
++- (NSDictionary<NSString *, id> *)toDictionary;
+++ (nullable instancetype)fromDictionary:(NSDictionary *)dict;
++@end
++
 +@interface OPDStoreApp : NSObject
 +@property (nonatomic, copy) NSString *name;
 +@property (nonatomic, copy) NSString *bundleIdentifier;
 +@property (nonatomic, copy) NSString *version;
++@property (nonatomic, copy) NSString *versionDate;
 +@property (nonatomic, copy) NSString *iconURL;
 +@property (nonatomic, copy) NSString *localizedDescription;
 +@property (nonatomic, copy) NSString *downloadURL;
 +@property (nonatomic, copy) NSString *developerName;
 +@property (nonatomic, copy) NSString *sourceName;
++@property (nonatomic, copy) NSString *sourceID;
 +@property (nonatomic, assign) long long sizeBytes;
++@property (nonatomic, assign) BOOL isCN;
 +@property (nonatomic, assign) BOOL catalogOnly; // YES for iTunes Search metadata results
 +@end
 +
 +@interface OPDStoreSource : NSObject
++@property (nonatomic, copy) NSString *sourceID;
 +@property (nonatomic, copy) NSString *sourceURL;
 +@property (nonatomic, copy) NSString *name;
 +@property (nonatomic, copy) NSString *subtitle;
 +@property (nonatomic, copy) NSString *iconURL;
++@property (nonatomic, assign) BOOL isCN;
++@property (nonatomic, assign) NSTimeInterval cachedAt;
 +@property (nonatomic, copy) NSArray<OPDStoreApp *> *apps;
 +@end
 +
@@ -141165,10 +141443,24 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +NSString * _Nullable OPDValidateSourceURLString(NSString * _Nullable rawURL);
 +BOOL OPDValidateIPAHeaderData(NSData * _Nullable headerData, NSString * _Nullable * _Nullable errorOut);
 +BOOL OPDValidateIPAFileAtURL(NSURL *fileURL, uint64_t * _Nullable fileSizeOut, NSString * _Nullable * _Nullable errorOut);
++OPDStoreSource * _Nullable OPDParseStoreSourceJSON(id _Nullable parsed,
++                                                   NSString * _Nullable sourceURL,
++                                                   NSString * _Nullable fallbackName);
 +OPDStoreSource * _Nullable OPDParseAltStoreSourceJSON(NSDictionary * _Nullable json, NSString * _Nullable sourceURL);
 +NSArray<OPDStoreApp *> *OPDParseITunesSearchJSON(NSDictionary * _Nullable json);
 +OPDInstallResult *OPDParseInstallResponseJSON(NSDictionary * _Nullable json, NSInteger statusCode);
 +NSString *OPDFormatByteSize(long long bytes);
++
++NSArray<OPDStoreSourceConfig *> *OPDDefaultStoreSourceConfigs(void);
++NSArray<OPDStoreSourceConfig *> *OPDLoadStoreSourceConfigs(NSUserDefaults * _Nullable defaults);
++void OPDSaveStoreSourceConfigs(NSArray<OPDStoreSourceConfig *> *configs, NSUserDefaults * _Nullable defaults);
++NSArray<OPDStoreSourceConfig *> *OPDResetStoreSourceConfigs(NSUserDefaults * _Nullable defaults);
++OPDStoreSourceConfig * _Nullable OPDMakeCustomSourceConfig(NSString * _Nullable rawURL, NSString * _Nullable displayName);
++
++NSString *OPDDefaultStoreCacheDirectory(void);
++BOOL OPDSaveCachedStoreSourceInDirectory(OPDStoreSource *source, NSString *sourceID, NSString *directoryPath);
++OPDStoreSource * _Nullable OPDLoadCachedStoreSourceInDirectory(NSString *sourceID, NSString *directoryPath);
++void OPDRemoveCachedStoreSourceInDirectory(NSString *sourceID, NSString *directoryPath);
 +
 +NSArray<NSString *> *OPDLoadSavedSourceURLs(NSUserDefaults * _Nullable defaults);
 +void OPDSaveSourceURLs(NSArray<NSString *> *urls, NSUserDefaults * _Nullable defaults);
@@ -141194,6 +141486,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +              completion:(void (^)(BOOL ok, BOOL enabled, NSString * _Nullable message))completion;
 +
 +- (void)fetchStoreSourceAtURL:(NSURL *)url
++                   completion:(void (^)(OPDStoreSource * _Nullable source, NSString * _Nullable errorMsg))completion;
++- (void)fetchStoreSourceAtURL:(NSURL *)url
++                 fallbackName:(NSString * _Nullable)fallbackName
 +                   completion:(void (^)(OPDStoreSource * _Nullable source, NSString * _Nullable errorMsg))completion;
 +- (void)searchITunesCatalogWithTerm:(NSString *)term
 +                         completion:(void (^)(NSArray<OPDStoreApp *> * _Nullable apps, NSString * _Nullable errorMsg))completion;
@@ -141221,17 +141516,20 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/tools/ios/OPDControl/OPDControlClient.m
-@@ -0,0 +1,1661 @@
+@@ -0,0 +1,2138 @@
 +// SPDX-License-Identifier: MIT
 +#import "OPDControlClient.h"
 +#import <fcntl.h>
 +#import <sys/stat.h>
 +#import <unistd.h>
 +
-+static NSString *const kOPDBaseURL          = @"http://127.0.0.1:2727";
-+static NSString *const kOPDClientHeader     = @"org.unixnu.opdcontrol";
-+static NSString *const kOPDSourceURLsKey    = @"OPDStoreSourceURLsV1";
-+static const uint64_t  kOPDMaxIPABytes      = 2ULL * 1024ULL * 1024ULL * 1024ULL;
++static NSString *const kOPDBaseURL            = @"http://127.0.0.1:2727";
++static NSString *const kOPDClientHeader       = @"org.unixnu.opdcontrol";
++static NSString *const kOPDSourceURLsKey      = @"OPDStoreSourceURLsV1";
++static NSString *const kOPDSourceConfigsV2Key = @"OPDStoreSourceConfigsV2";
++static NSString *const kOPDStoreUserAgent     = @"ESign/5.0 (iPad; iPadOS 27.0; OPDControl)";
++static const uint64_t  kOPDMaxIPABytes        = 2ULL * 1024ULL * 1024ULL * 1024ULL;
++static const NSUInteger kOPDMaxDescLength     = 260u;
 +
 +NSString *const OPDFeatureToggleKeyMultiAccount   = @"multi_account";
 +NSString *const OPDFeatureToggleKeyVpnNoPasscode  = @"vpn_no_passcode";
@@ -141247,6 +141545,57 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +@end
 +
 +@implementation OPDHwSnapshot
++@end
++
++@implementation OPDStoreSourceConfig
++
++- (id)copyWithZone:(NSZone * _Nullable)zone {
++    OPDStoreSourceConfig *c = [[[self class] allocWithZone:zone] init];
++    c.sourceID = self.sourceID;
++    c.name = self.name;
++    c.url = self.url;
++    c.enabled = self.enabled;
++    c.builtin = self.builtin;
++    c.isCN = self.isCN;
++    return c;
++}
++
++- (NSDictionary<NSString *, id> *)toDictionary {
++    return @{
++        @"id": self.sourceID ?: @"",
++        @"name": self.name ?: @"",
++        @"url": self.url ?: @"",
++        @"enabled": @(self.enabled),
++        @"builtin": @(self.builtin),
++        @"isCN": @(self.isCN),
++    };
++}
++
+++ (nullable instancetype)fromDictionary:(NSDictionary *)dict {
++    if (![dict isKindOfClass:[NSDictionary class]]) return nil;
++    NSString *rawURL = [dict[@"url"] isKindOfClass:[NSString class]] ? (NSString *)dict[@"url"] : nil;
++    NSString *normURL = OPDValidateSourceURLString(rawURL);
++    if (!normURL.length) return nil;
++    NSString *sid = [dict[@"id"] isKindOfClass:[NSString class]]
++        ? [(NSString *)dict[@"id"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
++        : @"";
++    NSString *name = [dict[@"name"] isKindOfClass:[NSString class]]
++        ? [(NSString *)dict[@"name"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
++        : @"";
++    if (!name.length) {
++        NSURL *u = [NSURL URLWithString:normURL];
++        name = u.host.length ? u.host : normURL;
++    }
++    OPDStoreSourceConfig *cfg = [[OPDStoreSourceConfig alloc] init];
++    cfg.sourceID = sid.length ? sid : OPDMakeCustomSourceConfig(normURL, name).sourceID;
++    cfg.name = name;
++    cfg.url = normURL;
++    cfg.enabled = [dict[@"enabled"] isKindOfClass:[NSNumber class]] ? [dict[@"enabled"] boolValue] : YES;
++    cfg.builtin = [dict[@"builtin"] isKindOfClass:[NSNumber class]] ? [dict[@"builtin"] boolValue] : NO;
++    cfg.isCN = [dict[@"isCN"] isKindOfClass:[NSNumber class]] ? [dict[@"isCN"] boolValue] : NO;
++    return cfg;
++}
++
 +@end
 +
 +@implementation OPDStoreApp
@@ -141964,14 +142313,161 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    return OPDValidateIPAHeaderData([NSData dataWithBytes:hdr length:4u], errorOut);
 +}
 +
-+OPDStoreSource * _Nullable OPDParseAltStoreSourceJSON(NSDictionary * _Nullable json, NSString * _Nullable sourceURL) {
-+    if (![json isKindOfClass:[NSDictionary class]]) return nil;
++static long long safeLongLong(id _Nullable obj) {
++    if ([obj isKindOfClass:[NSNumber class]]) {
++        if (CFGetTypeID((__bridge CFTypeRef)obj) == CFBooleanGetTypeID()) return 0;
++        long long v = [(NSNumber *)obj longLongValue];
++        return (v > 0) ? v : 0;
++    }
++    if ([obj isKindOfClass:[NSString class]]) {
++        long long v = [(NSString *)obj longLongValue];
++        return (v > 0) ? v : 0;
++    }
++    return 0;
++}
++
++static BOOL isLockedAppEntry(id _Nullable lockVal) {
++    if (!lockVal || lockVal == [NSNull null]) return NO;
++    if ([lockVal isKindOfClass:[NSNumber class]]) {
++        if (CFGetTypeID((__bridge CFTypeRef)lockVal) == CFBooleanGetTypeID()) {
++            return [(NSNumber *)lockVal boolValue];
++        }
++        return [(NSNumber *)lockVal integerValue] == 1;
++    }
++    if ([lockVal isKindOfClass:[NSString class]]) {
++        NSString *s = [[(NSString *)lockVal stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
++        return [s isEqualToString:@"1"] || [s isEqualToString:@"true"];
++    }
++    return NO;
++}
++
++static BOOL isDirectIPADownloadURL(NSString * _Nullable dl) {
++    if (!isHttpOrHttpsURL(dl)) return NO;
++    NSString *low = dl.lowercaseString;
++    if ([low containsString:@"udid."] || [low containsString:@"card."] ||
++        [low hasSuffix:@".html"] || [low hasSuffix:@".htm"]) {
++        return NO;
++    }
++    return [low containsString:@".ipa"] ||
++           [low containsString:@"/download"] ||
++           [low containsString:@"?f="] ||
++           [low containsString:@"/d/"] ||
++           [low containsString:@"dl="];
++}
++
++static NSString *truncateStoreDescription(NSString * _Nullable raw) {
++    NSString *s = safeTrimmedString(raw);
++    if (s.length <= kOPDMaxDescLength) return s;
++    NSRange comp = [s rangeOfComposedCharacterSequenceAtIndex:kOPDMaxDescLength - 1u];
++    NSUInteger endIdx = comp.location;
++    if (endIdx == 0 || endIdx > s.length) endIdx = kOPDMaxDescLength;
++    return [[s substringToIndex:endIdx] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
++}
++
++static NSString *deriveGitHubFallbackName(NSString * _Nullable sourceURL) {
++    if (!sourceURL.length) return @"软件源";
++    NSURL *u = [NSURL URLWithString:sourceURL];
++    NSArray<NSString *> *parts = u.pathComponents;
++    if (parts.count >= 4 && [parts[1] isEqualToString:@"repos"] && parts[3].length) {
++        return parts[3];
++    }
++    return u.host.length ? u.host : sourceURL;
++}
++
++OPDStoreSource * _Nullable OPDParseStoreSourceJSON(id _Nullable parsed,
++                                                   NSString * _Nullable sourceURL,
++                                                   NSString * _Nullable fallbackName) {
++    if (!parsed) return nil;
++    NSString *cleanFallback = safeTrimmedString(fallbackName);
++
++    // Case 1: GitHub Releases API JSON Array
++    if ([parsed isKindOfClass:[NSArray class]]) {
++        NSArray *releases = (NSArray *)parsed;
++        BOOL hasReleaseDict = NO;
++        for (id item in releases) {
++            if ([item isKindOfClass:[NSDictionary class]]) {
++                NSDictionary *d = (NSDictionary *)item;
++                if ([d[@"assets"] isKindOfClass:[NSArray class]] ||
++                    [d[@"tag_name"] isKindOfClass:[NSString class]]) {
++                    hasReleaseDict = YES;
++                    break;
++                }
++            }
++        }
++        if (releases.count > 0 && !hasReleaseDict) {
++            return nil;
++        }
++
++        OPDStoreSource *src = [[OPDStoreSource alloc] init];
++        src.sourceID = @"";
++        src.sourceURL = sourceURL ?: @"";
++        src.name = cleanFallback.length ? cleanFallback : deriveGitHubFallbackName(sourceURL);
++        src.subtitle = @"";
++        src.iconURL = @"";
++
++        NSMutableArray<OPDStoreApp *> *apps = [NSMutableArray array];
++        for (id item in releases) {
++            if (![item isKindOfClass:[NSDictionary class]]) continue;
++            NSDictionary *rel = (NSDictionary *)item;
++            NSString *tag = safeTrimmedString(rel[@"tag_name"]);
++            if (!tag.length) tag = @"latest";
++            NSString *relName = safeTrimmedString(rel[@"name"]);
++            NSString *pubDate = safeTrimmedString(rel[@"published_at"]);
++            NSString *body = truncateStoreDescription(rel[@"body"]);
++            NSArray *assets = [rel[@"assets"] isKindOfClass:[NSArray class]] ? rel[@"assets"] : nil;
++            if (!assets.count) continue;
++
++            for (id assetObj in assets) {
++                if (![assetObj isKindOfClass:[NSDictionary class]]) continue;
++                NSDictionary *asset = (NSDictionary *)assetObj;
++                NSString *assetName = safeTrimmedString(asset[@"name"]);
++                NSString *dl = safeTrimmedString(asset[@"browser_download_url"]);
++                if (![assetName.lowercaseString hasSuffix:@".ipa"] || !isHttpOrHttpsURL(dl)) continue;
++
++                NSString *rawName = assetName;
++                if (rawName.length > 4u) {
++                    rawName = [rawName substringToIndex:rawName.length - 4u];
++                }
++                NSString *displayName = [[rawName stringByReplacingOccurrencesOfString:@"_" withString:@" "]
++                    stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
++                if (!displayName.length) {
++                    displayName = relName.length ? relName : tag;
++                }
++
++                OPDStoreApp *app = [[OPDStoreApp alloc] init];
++                app.name = displayName;
++                app.bundleIdentifier = @"";
++                app.version = tag;
++                app.versionDate = pubDate;
++                app.iconURL = @"";
++                app.localizedDescription = body;
++                app.downloadURL = dl;
++                app.developerName = @"";
++                app.sourceName = src.name;
++                app.sourceID = @"";
++                app.sizeBytes = safeLongLong(asset[@"size"]);
++                app.isCN = NO;
++                app.catalogOnly = NO;
++                [apps addObject:app];
++            }
++        }
++        src.apps = apps;
++        return src;
++    }
++
++    // Case 2: AltStore / SideStore / Feather / ESign / AppTesters JSON Dictionary
++    if (![parsed isKindOfClass:[NSDictionary class]]) return nil;
++    NSDictionary *json = (NSDictionary *)parsed;
 +    NSArray *rawApps = [json[@"apps"] isKindOfClass:[NSArray class]] ? json[@"apps"] : nil;
 +    if (!rawApps) return nil;
 +
 +    OPDStoreSource *src = [[OPDStoreSource alloc] init];
++    src.sourceID = @"";
 +    src.sourceURL = sourceURL ?: @"";
 +    NSString *srcName = safeTrimmedString(json[@"name"]);
++    if (!srcName.length && cleanFallback.length) {
++        srcName = cleanFallback;
++    }
 +    if (!srcName.length && sourceURL.length) {
 +        NSURL *u = [NSURL URLWithString:sourceURL];
 +        srcName = u.host ?: sourceURL;
@@ -141981,52 +142477,70 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +        ? safeTrimmedString(json[@"subtitle"])
 +        : safeTrimmedString(json[@"description"]);
 +    NSString *srcIcon = safeTrimmedString(json[@"iconURL"]);
++    if (!srcIcon.length) srcIcon = safeTrimmedString(json[@"icon"]);
 +    src.iconURL = isHttpOrHttpsURL(srcIcon) ? srcIcon : @"";
 +
 +    NSMutableArray<OPDStoreApp *> *apps = [NSMutableArray arrayWithCapacity:rawApps.count];
 +    for (id item in rawApps) {
 +        if (![item isKindOfClass:[NSDictionary class]]) continue;
 +        NSDictionary *d = (NSDictionary *)item;
++        if (isLockedAppEntry(d[@"lock"])) continue;
++
 +        NSString *name = safeTrimmedString(d[@"name"]);
 +        NSString *bid  = safeTrimmedString(d[@"bundleIdentifier"]);
++        if (!bid.length) bid = safeTrimmedString(d[@"bundleID"]);
 +        NSString *ver  = safeTrimmedString(d[@"version"]);
++        NSString *verDate = safeTrimmedString(d[@"versionDate"]);
 +        NSString *dl   = safeTrimmedString(d[@"downloadURL"]);
++        if (!dl.length) dl = safeTrimmedString(d[@"url"]);
 +        NSString *desc = safeTrimmedString(d[@"localizedDescription"]);
++        if (!desc.length) desc = safeTrimmedString(d[@"versionDescription"]);
 +        if (!desc.length) desc = safeTrimmedString(d[@"subtitle"]);
 +        NSString *dev  = safeTrimmedString(d[@"developerName"]);
 +        NSString *icon = safeTrimmedString(d[@"iconURL"]);
-+        long long sz   = [d[@"size"] isKindOfClass:[NSNumber class]] ? [d[@"size"] longLongValue] : 0;
++        if (!icon.length) icon = safeTrimmedString(d[@"icon"]);
++        long long sz   = safeLongLong(d[@"size"]);
 +
 +        // AltStore v2 / SideStore format stores latest release inside versions[0].
 +        NSArray *versions = [d[@"versions"] isKindOfClass:[NSArray class]] ? d[@"versions"] : nil;
 +        if (versions.count > 0 && [versions[0] isKindOfClass:[NSDictionary class]]) {
 +            NSDictionary *v0 = (NSDictionary *)versions[0];
 +            if (!dl.length) dl = safeTrimmedString(v0[@"downloadURL"]);
++            if (!dl.length) dl = safeTrimmedString(v0[@"url"]);
 +            if (!ver.length) ver = safeTrimmedString(v0[@"version"]);
++            if (!verDate.length) verDate = safeTrimmedString(v0[@"date"]);
++            if (!verDate.length) verDate = safeTrimmedString(v0[@"versionDate"]);
 +            if (!desc.length) desc = safeTrimmedString(v0[@"localizedDescription"]);
-+            if (sz <= 0 && [v0[@"size"] isKindOfClass:[NSNumber class]]) {
-+                sz = [v0[@"size"] longLongValue];
-+            }
++            if (!desc.length) desc = safeTrimmedString(v0[@"versionDescription"]);
++            if (sz <= 0) sz = safeLongLong(v0[@"size"]);
 +        }
 +
-+        if (!name.length || !isHttpOrHttpsURL(dl)) continue;
++        if (!name.length || !isDirectIPADownloadURL(dl)) continue;
 +
 +        OPDStoreApp *app = [[OPDStoreApp alloc] init];
 +        app.name = name;
 +        app.bundleIdentifier = bid;
 +        app.version = ver.length ? ver : @"1.0";
++        app.versionDate = verDate;
 +        app.iconURL = isHttpOrHttpsURL(icon) ? icon : @"";
-+        app.localizedDescription = desc;
++        app.localizedDescription = truncateStoreDescription(desc);
 +        app.downloadURL = dl;
 +        app.developerName = dev;
 +        app.sourceName = src.name;
-+        app.sizeBytes = (sz > 0) ? sz : 0;
++        app.sourceID = @"";
++        app.sizeBytes = sz;
++        app.isCN = NO;
 +        app.catalogOnly = NO;
 +        [apps addObject:app];
 +    }
 +
 +    src.apps = apps;
 +    return src;
++}
++
++OPDStoreSource * _Nullable OPDParseAltStoreSourceJSON(NSDictionary * _Nullable json, NSString * _Nullable sourceURL) {
++    if (![json isKindOfClass:[NSDictionary class]]) return nil;
++    return OPDParseStoreSourceJSON(json, sourceURL, nil);
 +}
 +
 +NSArray<OPDStoreApp *> *OPDParseITunesSearchJSON(NSDictionary * _Nullable json) {
@@ -142115,6 +142629,257 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    return [NSString stringWithFormat:@"%lld B", bytes];
 +}
 +
++static uint64_t fnv1a64String(NSString *str) {
++    NSData *utf8 = [str dataUsingEncoding:NSUTF8StringEncoding];
++    const uint8_t *p = (const uint8_t *)utf8.bytes;
++    uint64_t h = 14695981039346656037ULL;
++    for (NSUInteger i = 0; i < utf8.length; ++i) {
++        h ^= (uint64_t)p[i];
++        h *= 1099511628211ULL;
++    }
++    return h;
++}
++
++static OPDStoreSourceConfig *makePresetSourceConfig(NSString *sourceID,
++                                                    NSString *name,
++                                                    NSString *url,
++                                                    BOOL enabled,
++                                                    BOOL isCN) {
++    OPDStoreSourceConfig *cfg = [[OPDStoreSourceConfig alloc] init];
++    cfg.sourceID = sourceID;
++    cfg.name = name;
++    cfg.url = url;
++    cfg.enabled = enabled;
++    cfg.builtin = YES;
++    cfg.isCN = isCN;
++    return cfg;
++}
++
++NSArray<OPDStoreSourceConfig *> *OPDDefaultStoreSourceConfigs(void) {
++    return @[
++        makePresetSourceConfig(@"doihot",      @"玩机派中文",         @"https://app.doihot.com/appstore",                                                YES, YES),
++        makePresetSourceConfig(@"qxnav",       @"奇心中文源",         @"https://app.qxnav.com/appstore",                                                 YES, YES),
++        makePresetSourceConfig(@"guoduo",      @"果多红果iPad",       @"https://api.github.com/repos/81199000/GuoDuo/releases?per_page=5",               YES, YES),
++        makePresetSourceConfig(@"hongguo_oss", @"红果独立版",         @"https://api.github.com/repos/OOIUa/hongguo-ios/releases?per_page=5",             YES, YES),
++        makePresetSourceConfig(@"owo",         @"OwO 开源源",        @"https://raw.githubusercontent.com/OwO-Network/Repo/main/apps.json",            YES, YES),
++        makePresetSourceConfig(@"nabzclan",    @"Sidelix 每日源",     @"https://apps.nabzclan.vip/repos/altstore.php",                                   YES, NO),
++        makePresetSourceConfig(@"wuxu",        @"WuXu 工具/模拟器",   @"https://wuxu1.github.io/wuxu-complete-plus.json",                                YES, NO),
++        makePresetSourceConfig(@"apptesters",  @"AppTesters 每日源",  @"https://repo.apptesters.org/",                                                   YES, NO),
++        makePresetSourceConfig(@"ipahub",      @"IPA-Hub 50源聚合",   @"https://raw.githubusercontent.com/luxdercito/ipa-hub/main/source.json",          NO,  NO),
++    ];
++}
++
++OPDStoreSourceConfig * _Nullable OPDMakeCustomSourceConfig(NSString * _Nullable rawURL, NSString * _Nullable displayName) {
++    NSString *norm = OPDValidateSourceURLString(rawURL);
++    if (!norm.length) return nil;
++    NSString *name = safeTrimmedString(displayName);
++    if (!name.length) {
++        NSURL *u = [NSURL URLWithString:norm];
++        name = u.host.length ? u.host : norm;
++    }
++    OPDStoreSourceConfig *cfg = [[OPDStoreSourceConfig alloc] init];
++    cfg.sourceID = [NSString stringWithFormat:@"custom_%016llx", (unsigned long long)fnv1a64String(norm)];
++    cfg.name = name;
++    cfg.url = norm;
++    cfg.enabled = YES;
++    cfg.builtin = NO;
++    cfg.isCN = NO;
++    return cfg;
++}
++
++NSArray<OPDStoreSourceConfig *> *OPDLoadStoreSourceConfigs(NSUserDefaults * _Nullable defaults) {
++    NSUserDefaults *ud = defaults ?: [NSUserDefaults standardUserDefaults];
++    id rawV2 = [ud objectForKey:kOPDSourceConfigsV2Key];
++    if ([rawV2 isKindOfClass:[NSArray class]]) {
++        NSMutableArray<OPDStoreSourceConfig *> *parsed = [NSMutableArray array];
++        NSMutableSet<NSString *> *seenURLs = [NSMutableSet set];
++        for (id item in (NSArray *)rawV2) {
++            if (![item isKindOfClass:[NSDictionary class]]) continue;
++            OPDStoreSourceConfig *cfg = [OPDStoreSourceConfig fromDictionary:(NSDictionary *)item];
++            if (cfg && ![seenURLs containsObject:cfg.url]) {
++                [seenURLs addObject:cfg.url];
++                [parsed addObject:cfg];
++            }
++        }
++        if (parsed.count > 0) {
++            return parsed;
++        }
++    }
++
++    // First launch or empty V2 config: seed all 9 built-in presets and seamlessly migrate V1 custom URLs.
++    NSMutableArray<OPDStoreSourceConfig *> *seeded = [NSMutableArray arrayWithArray:OPDDefaultStoreSourceConfigs()];
++    NSMutableSet<NSString *> *seenURLs = [NSMutableSet set];
++    for (OPDStoreSourceConfig *cfg in seeded) {
++        [seenURLs addObject:cfg.url];
++    }
++    NSArray<NSString *> *legacyURLs = OPDLoadSavedSourceURLs(ud);
++    for (NSString *legacyURL in legacyURLs) {
++        if (![seenURLs containsObject:legacyURL]) {
++            OPDStoreSourceConfig *custom = OPDMakeCustomSourceConfig(legacyURL, nil);
++            if (custom) {
++                [seenURLs addObject:custom.url];
++                [seeded addObject:custom];
++            }
++        }
++    }
++    OPDSaveStoreSourceConfigs(seeded, ud);
++    return seeded;
++}
++
++void OPDSaveStoreSourceConfigs(NSArray<OPDStoreSourceConfig *> *configs, NSUserDefaults * _Nullable defaults) {
++    NSUserDefaults *ud = defaults ?: [NSUserDefaults standardUserDefaults];
++    NSMutableArray<NSDictionary<NSString *, id> *> *encoded = [NSMutableArray arrayWithCapacity:configs.count];
++    NSMutableSet<NSString *> *seenURLs = [NSMutableSet set];
++    for (OPDStoreSourceConfig *cfg in configs) {
++        if (![cfg isKindOfClass:[OPDStoreSourceConfig class]]) continue;
++        NSString *norm = OPDValidateSourceURLString(cfg.url);
++        if (!norm.length || [seenURLs containsObject:norm]) continue;
++        [seenURLs addObject:norm];
++        OPDStoreSourceConfig *copy = [cfg copy];
++        copy.url = norm;
++        if (!copy.sourceID.length) {
++            copy.sourceID = OPDMakeCustomSourceConfig(norm, copy.name).sourceID;
++        }
++        if (!copy.name.length) {
++            NSURL *u = [NSURL URLWithString:norm];
++            copy.name = u.host.length ? u.host : norm;
++        }
++        [encoded addObject:[copy toDictionary]];
++    }
++    [ud setObject:encoded forKey:kOPDSourceConfigsV2Key];
++}
++
++NSArray<OPDStoreSourceConfig *> *OPDResetStoreSourceConfigs(NSUserDefaults * _Nullable defaults) {
++    NSArray<OPDStoreSourceConfig *> *fresh = OPDDefaultStoreSourceConfigs();
++    OPDSaveStoreSourceConfigs(fresh, defaults);
++    return fresh;
++}
++
++static NSString *sanitizeCacheSourceID(NSString * _Nullable sourceID) {
++    NSString *s = safeTrimmedString(sourceID);
++    if (!s.length) return @"";
++    NSMutableString *out = [NSMutableString stringWithCapacity:s.length];
++    for (NSUInteger i = 0; i < s.length && out.length < 64u; ++i) {
++        unichar ch = [s characterAtIndex:i];
++        BOOL ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
++                  (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
++        [out appendFormat:@"%C", (unichar)(ok ? ch : (unichar)'_')];
++    }
++    return out;
++}
++
++NSString *OPDDefaultStoreCacheDirectory(void) {
++    NSArray<NSString *> *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
++    NSString *base = caches.firstObject.length ? caches.firstObject : NSTemporaryDirectory();
++    return [base stringByAppendingPathComponent:@"OPDStoreRepos"];
++}
++
++BOOL OPDSaveCachedStoreSourceInDirectory(OPDStoreSource *source, NSString *sourceID, NSString *directoryPath) {
++    if (![source isKindOfClass:[OPDStoreSource class]] || !directoryPath.length) return NO;
++    NSString *safeID = sanitizeCacheSourceID(sourceID);
++    if (!safeID.length) return NO;
++
++    NSError *dirErr = nil;
++    if (![[NSFileManager defaultManager] createDirectoryAtPath:directoryPath
++                                   withIntermediateDirectories:YES
++                                                    attributes:nil
++                                                         error:&dirErr]) {
++        return NO;
++    }
++
++    NSMutableArray<NSDictionary<NSString *, id> *> *encodedApps = [NSMutableArray arrayWithCapacity:source.apps.count];
++    for (OPDStoreApp *app in source.apps) {
++        [encodedApps addObject:@{
++            @"n": app.name ?: @"",
++            @"b": app.bundleIdentifier ?: @"",
++            @"v": app.version ?: @"",
++            @"vd": app.versionDate ?: @"",
++            @"i": app.iconURL ?: @"",
++            @"d": app.localizedDescription ?: @"",
++            @"u": app.downloadURL ?: @"",
++            @"dev": app.developerName ?: @"",
++            @"sn": app.sourceName ?: @"",
++            @"sz": @(app.sizeBytes),
++        }];
++    }
++
++    NSTimeInterval nowTs = [[NSDate date] timeIntervalSince1970];
++    NSDictionary<NSString *, id> *payload = @{
++        @"schema": @1,
++        @"cachedAt": @(nowTs),
++        @"sourceID": source.sourceID.length ? source.sourceID : sourceID,
++        @"sourceURL": source.sourceURL ?: @"",
++        @"name": source.name ?: @"",
++        @"subtitle": source.subtitle ?: @"",
++        @"iconURL": source.iconURL ?: @"",
++        @"isCN": @(source.isCN),
++        @"apps": encodedApps,
++    };
++
++    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
++    if (!data.length) return NO;
++    NSString *filePath = [directoryPath stringByAppendingPathComponent:[safeID stringByAppendingString:@".json"]];
++    return [data writeToFile:filePath options:NSDataWritingAtomic error:nil];
++}
++
++OPDStoreSource * _Nullable OPDLoadCachedStoreSourceInDirectory(NSString *sourceID, NSString *directoryPath) {
++    if (!directoryPath.length) return nil;
++    NSString *safeID = sanitizeCacheSourceID(sourceID);
++    if (!safeID.length) return nil;
++    NSString *filePath = [directoryPath stringByAppendingPathComponent:[safeID stringByAppendingString:@".json"]];
++    NSData *data = [NSData dataWithContentsOfFile:filePath];
++    if (!data.length) return nil;
++    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
++    if (![parsed isKindOfClass:[NSDictionary class]]) return nil;
++    NSDictionary *d = (NSDictionary *)parsed;
++    if (![d[@"schema"] isKindOfClass:[NSNumber class]] || [d[@"schema"] integerValue] != 1) return nil;
++    NSArray *rawApps = [d[@"apps"] isKindOfClass:[NSArray class]] ? d[@"apps"] : nil;
++    if (!rawApps) return nil;
++
++    OPDStoreSource *src = [[OPDStoreSource alloc] init];
++    src.sourceID = safeTrimmedString(d[@"sourceID"]).length ? safeTrimmedString(d[@"sourceID"]) : sourceID;
++    src.sourceURL = safeTrimmedString(d[@"sourceURL"]);
++    src.name = safeTrimmedString(d[@"name"]).length ? safeTrimmedString(d[@"name"]) : @"软件源";
++    src.subtitle = safeTrimmedString(d[@"subtitle"]);
++    src.iconURL = safeTrimmedString(d[@"iconURL"]);
++    src.isCN = [d[@"isCN"] isKindOfClass:[NSNumber class]] ? [d[@"isCN"] boolValue] : NO;
++    src.cachedAt = [d[@"cachedAt"] isKindOfClass:[NSNumber class]] ? [d[@"cachedAt"] doubleValue] : 0.0;
++
++    NSMutableArray<OPDStoreApp *> *apps = [NSMutableArray arrayWithCapacity:rawApps.count];
++    for (id item in rawApps) {
++        if (![item isKindOfClass:[NSDictionary class]]) continue;
++        NSDictionary *a = (NSDictionary *)item;
++        NSString *name = safeTrimmedString(a[@"n"]);
++        NSString *dl = safeTrimmedString(a[@"u"]);
++        if (!name.length || !isHttpOrHttpsURL(dl)) continue;
++        OPDStoreApp *app = [[OPDStoreApp alloc] init];
++        app.name = name;
++        app.bundleIdentifier = safeTrimmedString(a[@"b"]);
++        app.version = safeTrimmedString(a[@"v"]).length ? safeTrimmedString(a[@"v"]) : @"1.0";
++        app.versionDate = safeTrimmedString(a[@"vd"]);
++        app.iconURL = safeTrimmedString(a[@"i"]);
++        app.localizedDescription = safeString(a[@"d"]);
++        app.downloadURL = dl;
++        app.developerName = safeTrimmedString(a[@"dev"]);
++        app.sourceName = safeTrimmedString(a[@"sn"]).length ? safeTrimmedString(a[@"sn"]) : src.name;
++        app.sourceID = src.sourceID;
++        app.sizeBytes = safeLongLong(a[@"sz"]);
++        app.isCN = src.isCN;
++        app.catalogOnly = NO;
++        [apps addObject:app];
++    }
++    src.apps = apps;
++    return src;
++}
++
++void OPDRemoveCachedStoreSourceInDirectory(NSString *sourceID, NSString *directoryPath) {
++    if (!directoryPath.length) return;
++    NSString *safeID = sanitizeCacheSourceID(sourceID);
++    if (!safeID.length) return;
++    NSString *filePath = [directoryPath stringByAppendingPathComponent:[safeID stringByAppendingString:@".json"]];
++    (void)unlink(filePath.fileSystemRepresentation);
++}
++
 +NSArray<NSString *> *OPDLoadSavedSourceURLs(NSUserDefaults * _Nullable defaults) {
 +    NSUserDefaults *ud = defaults ?: [NSUserDefaults standardUserDefaults];
 +    id raw = [ud objectForKey:kOPDSourceURLsKey];
@@ -142199,8 +142964,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +        _session = [NSURLSession sessionWithConfiguration:cfg];
 +
 +        NSURLSessionConfiguration *webCfg = [NSURLSessionConfiguration defaultSessionConfiguration];
-+        webCfg.timeoutIntervalForRequest = 15.0;
-+        webCfg.timeoutIntervalForResource = 30.0;
++        webCfg.timeoutIntervalForRequest = 30.0;
++        webCfg.timeoutIntervalForResource = 60.0;
 +        _webSession = [NSURLSession sessionWithConfiguration:webCfg];
 +
 +        NSURLSessionConfiguration *txCfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
@@ -142406,10 +143171,18 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +- (void)fetchStoreSourceAtURL:(NSURL *)url
 +                   completion:(void (^)(OPDStoreSource * _Nullable, NSString * _Nullable))completion {
++    [self fetchStoreSourceAtURL:url fallbackName:nil completion:completion];
++}
++
++- (void)fetchStoreSourceAtURL:(NSURL *)url
++                 fallbackName:(NSString * _Nullable)fallbackName
++                   completion:(void (^)(OPDStoreSource * _Nullable, NSString * _Nullable))completion {
 +    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
 +                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-+                                                   timeoutInterval:15.0];
-+    [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
++                                                   timeoutInterval:30.0];
++    [req setValue:@"application/json, */*" forHTTPHeaderField:@"Accept"];
++    [req setValue:kOPDStoreUserAgent forHTTPHeaderField:@"User-Agent"];
++    NSString *fallbackCopy = [fallbackName copy];
 +    NSURLSessionDataTask *task = [self.webSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
 +        NSHTTPURLResponse *http = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)resp : nil;
 +        if (err || !data) {
@@ -142422,10 +143195,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, msg); });
 +            return;
 +        }
-+        id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-+        OPDStoreSource *src = [parsed isKindOfClass:[NSDictionary class]]
-+            ? OPDParseAltStoreSourceJSON((NSDictionary *)parsed, url.absoluteString)
-+            : nil;
++        id parsed = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingFragmentsAllowed error:nil];
++        OPDStoreSource *src = OPDParseStoreSourceJSON(parsed, url.absoluteString, fallbackCopy);
 +        if (!src) {
 +            dispatch_async(dispatch_get_main_queue(), ^{
 +                completion(nil, @"该地址不是有效的软件源格式（未找到应用列表）。");
@@ -142692,6 +143463,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:downloadURL
 +                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
 +                                                   timeoutInterval:60.0];
++    [req setValue:kOPDStoreUserAgent forHTTPHeaderField:@"User-Agent"];
 +    NSURLSessionDownloadTask *dlTask = [self.transferSession downloadTaskWithRequest:req];
 +    @synchronized (self.transferContexts) {
 +        self.transferContexts[@(dlTask.taskIdentifier)] = ctx;
@@ -142903,7 +143675,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/tools/ios/OPDControl/OPDControlViewController.m
-@@ -0,0 +1,3071 @@
+@@ -0,0 +1,3786 @@
 +// SPDX-License-Identifier: MIT
 +#import "OPDControlViewController.h"
 +#import "OPDControlClient.h"
@@ -144510,7 +145282,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +@property (nonatomic, strong) UILabel *descLabel;
 +@property (nonatomic, strong) UIButton *actionButton;
 +@property (nonatomic, copy, nullable) NSString *representedIconURL;
++@property (nonatomic, copy, nullable) NSString *representedBundleID;
 +@property (nonatomic, copy, nullable) void (^onActionTap)(void);
++- (void)applyFetchedIconURL:(NSString *)iconURL;
 +@end
 +
 +@implementation OPDStoreAppCell
@@ -144587,6 +145361,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +- (void)prepareForReuse {
 +    [super prepareForReuse];
 +    self.representedIconURL = nil;
++    self.representedBundleID = nil;
 +    self.onActionTap = nil;
 +    self.iconView.image = [self placeholderIcon];
 +    self.iconView.contentMode = UIViewContentModeCenter;
@@ -144601,13 +145376,33 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    if (self.onActionTap) self.onActionTap();
 +}
 +
++- (void)applyFetchedIconURL:(NSString *)iconURL {
++    if (!iconURL.length) return;
++    self.representedIconURL = iconURL;
++    NSString *expectedURL = [iconURL copy];
++    __weak typeof(self) weakSelf = self;
++    [[OPDControlClient sharedClient] fetchImageDataAtURLString:expectedURL completion:^(NSData * _Nullable data) {
++        __strong typeof(weakSelf) self = weakSelf;
++        if (!self || ![self.representedIconURL isEqualToString:expectedURL] || !data.length) return;
++        UIImage *img = [UIImage imageWithData:data];
++        if (img) {
++            self.iconView.contentMode = UIViewContentModeScaleAspectFill;
++            self.iconView.image = img;
++        }
++    }];
++}
++
 +- (void)configureWithApp:(OPDStoreApp *)app
 +              installing:(BOOL)installing
 +               installed:(BOOL)installed
 +                onAction:(void (^)(void))onAction {
 +    self.titleLabel.text = app.name;
 +    NSMutableArray<NSString *> *metaParts = [NSMutableArray array];
-+    if (app.version.length) [metaParts addObject:[NSString stringWithFormat:@"v%@", app.version]];
++    if (app.version.length) {
++        NSString *v = app.version;
++        BOOL hasPrefixV = [v hasPrefix:@"v"] || [v hasPrefix:@"V"] || [v isEqualToString:@"--"];
++        [metaParts addObject:(hasPrefixV ? v : [NSString stringWithFormat:@"v%@", v])];
++    }
 +    NSString *sz = OPDFormatByteSize(app.sizeBytes);
 +    if (sz.length) [metaParts addObject:sz];
 +    if (app.sourceName.length) [metaParts addObject:app.sourceName];
@@ -144615,6 +145410,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    self.descLabel.text = app.localizedDescription.length ? app.localizedDescription : (app.developerName ?: @"");
 +    self.descLabel.hidden = (self.descLabel.text.length == 0);
 +    self.onActionTap = onAction;
++    self.representedBundleID = app.bundleIdentifier;
 +
 +    UIButtonConfiguration *btnCfg = [UIButtonConfiguration tintedButtonConfiguration];
 +    btnCfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
@@ -144654,17 +145450,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    self.iconView.contentMode = UIViewContentModeCenter;
 +    self.representedIconURL = app.iconURL;
 +    if (app.iconURL.length) {
-+        NSString *expectedURL = [app.iconURL copy];
-+        __weak typeof(self) weakSelf = self;
-+        [[OPDControlClient sharedClient] fetchImageDataAtURLString:expectedURL completion:^(NSData * _Nullable data) {
-+            __strong typeof(weakSelf) self = weakSelf;
-+            if (!self || ![self.representedIconURL isEqualToString:expectedURL] || !data.length) return;
-+            UIImage *img = [UIImage imageWithData:data];
-+            if (img) {
-+                self.iconView.contentMode = UIViewContentModeScaleAspectFill;
-+                self.iconView.image = img;
-+            }
-+        }];
++        [self applyFetchedIconURL:app.iconURL];
 +    }
 +}
 +
@@ -144838,13 +145624,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +        heroIcon.contentMode = UIViewContentModeScaleAspectFit;
 +
 +        UILabel *titleLbl = [[UILabel alloc] init];
-+        titleLbl.text = @"安装 iPad 应用";
++        titleLbl.text = @"暂无已启用的软件源";
 +        titleLbl.font = [UIFont systemFontOfSize:20.0 weight:UIFontWeightSemibold];
 +        titleLbl.textColor = [UIColor labelColor];
 +        titleLbl.textAlignment = NSTextAlignmentCenter;
 +
 +        UILabel *subLbl = [[UILabel alloc] init];
-+        subLbl.text = @"从「文件」选择本地 IPA 安装包，或添加软件源浏览并一键安装。在 Safari、文件或隔空投送中点按 .ipa 文件也可直接打开安装。";
++        subLbl.text = @"可在「软件源」中开启内置源或添加自定义源，也可直接从「文件」导入本地 IPA 安装包。";
 +        subLbl.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightRegular];
 +        subLbl.textColor = [UIColor secondaryLabelColor];
 +        subLbl.numberOfLines = 0;
@@ -144865,8 +145651,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +        [importBtn addTarget:self action:@selector(handleImport) forControlEvents:UIControlEventTouchUpInside];
 +
 +        UIButtonConfiguration *srcCfg = [UIButtonConfiguration tintedButtonConfiguration];
-+        srcCfg.title = @"添加软件源";
-+        srcCfg.image = [UIImage systemImageNamed:@"plus.circle.fill"];
++        srcCfg.title = @"管理软件源";
++        srcCfg.image = [UIImage systemImageNamed:@"slider.horizontal.3"];
 +        srcCfg.imagePadding = 6.0;
 +        srcCfg.cornerStyle = UIButtonConfigurationCornerStyleLarge;
 +        srcCfg.contentInsets = NSDirectionalEdgeInsetsMake(12.0, 12.0, 12.0, 12.0);
@@ -144913,27 +145699,293 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +@end
 +
++#pragma mark - Store Scope Filter Bar (Fixed Height, Zero Flicker)
++
++static NSString *const kOPDScopeAll = @"__all__";
++static NSString *const kOPDScopeCN  = @"__cn__";
++
++@interface OPDStoreScopeItem : NSObject
++@property (nonatomic, copy) NSString *key;
++@property (nonatomic, copy) NSString *title;
++@end
++
++@implementation OPDStoreScopeItem
++@end
++
++@interface OPDStoreScopeBar : UIView
++@property (nonatomic, strong) UIScrollView *scrollView;
++@property (nonatomic, strong) UIStackView *stackView;
++@property (nonatomic, strong) NSArray<OPDStoreScopeItem *> *items;
++@property (nonatomic, strong) NSMutableArray<UIButton *> *buttons;
++@property (nonatomic, copy) NSString *selectedKey;
++@property (nonatomic, copy, nullable) void (^onSelectKey)(NSString *key);
++- (void)setItems:(NSArray<OPDStoreScopeItem *> *)items selectedKey:(NSString *)selectedKey;
++@end
++
++@implementation OPDStoreScopeBar
++
++- (instancetype)initWithFrame:(CGRect)frame {
++    self = [super initWithFrame:frame];
++    if (self) {
++        self.backgroundColor = [UIColor systemGroupedBackgroundColor];
++        self.buttons = [NSMutableArray array];
++        self.items = @[];
++        self.selectedKey = kOPDScopeAll;
++
++        self.scrollView = [[UIScrollView alloc] init];
++        self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
++        self.scrollView.showsHorizontalScrollIndicator = NO;
++        self.scrollView.showsVerticalScrollIndicator = NO;
++        self.scrollView.alwaysBounceHorizontal = YES;
++        self.scrollView.contentInset = UIEdgeInsetsMake(0.0, 16.0, 0.0, 16.0);
++        [self addSubview:self.scrollView];
++
++        self.stackView = [[UIStackView alloc] init];
++        self.stackView.translatesAutoresizingMaskIntoConstraints = NO;
++        self.stackView.axis = UILayoutConstraintAxisHorizontal;
++        self.stackView.alignment = UIStackViewAlignmentCenter;
++        self.stackView.spacing = 8.0;
++        [self.scrollView addSubview:self.stackView];
++
++        UIView *hairline = [[UIView alloc] init];
++        hairline.translatesAutoresizingMaskIntoConstraints = NO;
++        hairline.backgroundColor = [UIColor separatorColor];
++        [self addSubview:hairline];
++
++        [NSLayoutConstraint activateConstraints:@[
++            [self.scrollView.topAnchor constraintEqualToAnchor:self.topAnchor],
++            [self.scrollView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
++            [self.scrollView.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
++            [self.scrollView.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
++
++            [self.stackView.topAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.topAnchor],
++            [self.stackView.bottomAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.bottomAnchor],
++            [self.stackView.leadingAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.leadingAnchor],
++            [self.stackView.trailingAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.trailingAnchor],
++            [self.stackView.heightAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.heightAnchor],
++
++            [hairline.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
++            [hairline.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
++            [hairline.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
++            [hairline.heightAnchor constraintEqualToConstant:0.5],
++        ]];
++    }
++    return self;
++}
++
++- (UIButtonConfiguration *)configurationForTitle:(NSString *)title selected:(BOOL)selected {
++    UIButtonConfiguration *cfg = selected
++        ? [UIButtonConfiguration filledButtonConfiguration]
++        : [UIButtonConfiguration plainButtonConfiguration];
++    cfg.title = title;
++    cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
++    cfg.contentInsets = NSDirectionalEdgeInsetsMake(6.0, 13.0, 6.0, 13.0);
++    if (selected) {
++        cfg.baseBackgroundColor = [UIColor systemBlueColor];
++        cfg.baseForegroundColor = [UIColor whiteColor];
++    } else {
++        cfg.background.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
++        cfg.baseForegroundColor = [UIColor labelColor];
++    }
++    cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *inAttrs) {
++        NSMutableDictionary *out = [inAttrs mutableCopy];
++        out[NSFontAttributeName] = [UIFont systemFontOfSize:13.5 weight:(selected ? UIFontWeightSemibold : UIFontWeightMedium)];
++        return out;
++    };
++    return cfg;
++}
++
++- (BOOL)itemsEqual:(NSArray<OPDStoreScopeItem *> *)a to:(NSArray<OPDStoreScopeItem *> *)b {
++    if (a.count != b.count) return NO;
++    for (NSUInteger i = 0; i < a.count; ++i) {
++        if (![a[i].key isEqualToString:b[i].key] || ![a[i].title isEqualToString:b[i].title]) {
++            return NO;
++        }
++    }
++    return YES;
++}
++
++- (void)setItems:(NSArray<OPDStoreScopeItem *> *)items selectedKey:(NSString *)selectedKey {
++    NSString *targetKey = selectedKey.length ? selectedKey : kOPDScopeAll;
++    if ([self itemsEqual:self.items to:items]) {
++        if (![self.selectedKey isEqualToString:targetKey]) {
++            self.selectedKey = targetKey;
++            [self updateSelectionStyling];
++        }
++        return;
++    }
++    self.items = [items copy];
++    self.selectedKey = targetKey;
++    for (UIView *v in [self.stackView.arrangedSubviews copy]) {
++        [self.stackView removeArrangedSubview:v];
++        [v removeFromSuperview];
++    }
++    [self.buttons removeAllObjects];
++
++    for (NSUInteger i = 0; i < self.items.count; ++i) {
++        OPDStoreScopeItem *it = self.items[i];
++        BOOL sel = [it.key isEqualToString:self.selectedKey];
++        UIButton *btn = [UIButton buttonWithConfiguration:[self configurationForTitle:it.title selected:sel] primaryAction:nil];
++        btn.tag = (NSInteger)i;
++        [btn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
++        [btn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
++        [btn addTarget:self action:@selector(onPillTapped:) forControlEvents:UIControlEventTouchUpInside];
++        [self.stackView addArrangedSubview:btn];
++        [self.buttons addObject:btn];
++    }
++}
++
++- (void)updateSelectionStyling {
++    for (NSUInteger i = 0; i < self.buttons.count && i < self.items.count; ++i) {
++        OPDStoreScopeItem *it = self.items[i];
++        BOOL sel = [it.key isEqualToString:self.selectedKey];
++        self.buttons[i].configuration = [self configurationForTitle:it.title selected:sel];
++    }
++}
++
++- (void)onPillTapped:(UIButton *)sender {
++    NSUInteger idx = (NSUInteger)sender.tag;
++    if (idx >= self.items.count) return;
++    NSString *key = self.items[idx].key;
++    if ([key isEqualToString:self.selectedKey]) return;
++    self.selectedKey = key;
++    [self updateSelectionStyling];
++    if (self.onSelectKey) {
++        self.onSelectKey(key);
++    }
++}
++
++@end
++
 +#pragma mark - Source Manager Modal (Explicit Close Button Only)
 +
 +@interface OPDSourceManagerViewController : UITableViewController
-+@property (nonatomic, strong) NSMutableArray<NSString *> *sourceURLs;
++@property (nonatomic, strong) NSMutableArray<OPDStoreSourceConfig *> *sourceConfigs;
 +@property (nonatomic, copy) NSDictionary<NSString *, OPDStoreSource *> *loadedSources;
++@property (nonatomic, copy) NSSet<NSString *> *loadingIDs;
 +@property (nonatomic, copy) NSDictionary<NSString *, NSString *> *sourceErrors;
-+@property (nonatomic, copy, nullable) void (^onSourcesChanged)(NSArray<NSString *> *urls, OPDStoreSource * _Nullable newlyFetched);
++@property (nonatomic, assign) BOOL addingCustomSource;
++@property (nonatomic, copy, nullable) void (^onConfigsChanged)(NSArray<OPDStoreSourceConfig *> *configs,
++                                                               OPDStoreSource * _Nullable newlyFetched,
++                                                               NSString * _Nullable toggledOnSourceID,
++                                                               BOOL didReset);
++- (void)updateLoadedSources:(NSDictionary<NSString *, OPDStoreSource *> *)loaded
++                 loadingIDs:(NSSet<NSString *> *)loadingIDs
++               sourceErrors:(NSDictionary<NSString *, NSString *> *)errors;
 +@end
 +
 +@implementation OPDSourceManagerViewController
 +
-+- (instancetype)initWithSourceURLs:(NSArray<NSString *> *)urls
-+                     loadedSources:(NSDictionary<NSString *, OPDStoreSource *> *)loaded
-+                      sourceErrors:(NSDictionary<NSString *, NSString *> *)errors {
++- (instancetype)initWithSourceConfigs:(NSArray<OPDStoreSourceConfig *> *)configs
++                        loadedSources:(NSDictionary<NSString *, OPDStoreSource *> *)loaded
++                           loadingIDs:(NSSet<NSString *> *)loadingIDs
++                         sourceErrors:(NSDictionary<NSString *, NSString *> *)errors {
 +    self = [super initWithStyle:UITableViewStyleInsetGrouped];
 +    if (self) {
-+        _sourceURLs = [urls mutableCopy] ?: [NSMutableArray array];
++        _sourceConfigs = [NSMutableArray arrayWithCapacity:configs.count];
++        for (OPDStoreSourceConfig *c in configs) {
++            [_sourceConfigs addObject:[c copy]];
++        }
 +        _loadedSources = [loaded copy] ?: @{};
++        _loadingIDs = [loadingIDs copy] ?: [NSSet set];
 +        _sourceErrors = [errors copy] ?: @{};
 +    }
 +    return self;
++}
++
++- (void)updateLoadedSources:(NSDictionary<NSString *, OPDStoreSource *> *)loaded
++                 loadingIDs:(NSSet<NSString *> *)loadingIDs
++               sourceErrors:(NSDictionary<NSString *, NSString *> *)errors {
++    self.loadedSources = [loaded copy] ?: @{};
++    self.loadingIDs = [loadingIDs copy] ?: [NSSet set];
++    self.sourceErrors = [errors copy] ?: @{};
++    if (!self.isViewLoaded) return;
++    [self refreshVisibleSourceCellsInPlace];
++}
++
++- (void)refreshVisibleSourceCellsInPlace {
++    NSArray<OPDStoreSourceConfig *> *builtins = [self builtinConfigs];
++    NSArray<OPDStoreSourceConfig *> *customs = [self customConfigs];
++    for (NSIndexPath *ip in self.tableView.indexPathsForVisibleRows) {
++        if (ip.section != 0 && ip.section != 1) continue;
++        NSArray<OPDStoreSourceConfig *> *list = (ip.section == 0) ? builtins : customs;
++        if ((NSUInteger)ip.row >= list.count) continue;
++        UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:ip];
++        if (!cell || ![cell.accessoryView isKindOfClass:[UISwitch class]]) continue;
++        OPDStoreSourceConfig *cfg = list[(NSUInteger)ip.row];
++        NSUInteger globalIdx = [self.sourceConfigs indexOfObjectIdenticalTo:cfg];
++        [self configureSourceCell:cell forConfig:cfg globalIndex:globalIdx syncSwitch:NO];
++    }
++}
++
++- (void)configureSourceCell:(UITableViewCell *)cell
++                  forConfig:(OPDStoreSourceConfig *)cfg
++                globalIndex:(NSUInteger)globalIdx
++                 syncSwitch:(BOOL)syncSwitch {
++    cell.textLabel.text = cfg.isCN ? [NSString stringWithFormat:@"%@ · 中文", cfg.name] : cfg.name;
++    cell.textLabel.textColor = cfg.enabled ? [UIColor labelColor] : [UIColor secondaryLabelColor];
++
++    OPDStoreSource *src = self.loadedSources[cfg.sourceID];
++    NSString *err = self.sourceErrors[cfg.sourceID];
++    BOOL isLoading = [self.loadingIDs containsObject:cfg.sourceID];
++
++    if (!cfg.enabled) {
++        if ([cfg.sourceID isEqualToString:@"ipahub"]) {
++            cell.detailTextLabel.text = @"已停用 · 聚合源体积较大，可按需开启";
++        } else {
++            cell.detailTextLabel.text = @"已停用";
++        }
++        cell.detailTextLabel.textColor = [UIColor tertiaryLabelColor];
++    } else if (isLoading && !src) {
++        cell.detailTextLabel.text = @"正在更新…";
++        cell.detailTextLabel.textColor = [UIColor systemBlueColor];
++    } else if (src) {
++        cell.detailTextLabel.text = isLoading
++            ? [NSString stringWithFormat:@"%lu 款应用 · 正在检查更新…", (unsigned long)src.apps.count]
++            : [NSString stringWithFormat:@"已加载 %lu 款应用", (unsigned long)src.apps.count];
++        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
++    } else if (err.length) {
++        cell.detailTextLabel.text = [NSString stringWithFormat:@"加载失败：%@", err];
++        cell.detailTextLabel.textColor = [UIColor systemOrangeColor];
++    } else {
++        cell.detailTextLabel.text = cfg.builtin ? @"等待刷新…" : cfg.url;
++        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
++    }
++
++    UISwitch *sw = [cell.accessoryView isKindOfClass:[UISwitch class]] ? (UISwitch *)cell.accessoryView : nil;
++    if (!sw) {
++        sw = [[UISwitch alloc] init];
++        [sw addTarget:self action:@selector(onSourceSwitchChanged:) forControlEvents:UIControlEventValueChanged];
++        cell.accessoryView = sw;
++    }
++    sw.tag = (globalIdx != NSNotFound) ? (NSInteger)globalIdx : -1;
++    if (syncSwitch && sw.isOn != cfg.enabled) {
++        [sw setOn:cfg.enabled animated:NO];
++    }
++}
++
++- (NSArray<OPDStoreSourceConfig *> *)builtinConfigs {
++    NSMutableArray<OPDStoreSourceConfig *> *out = [NSMutableArray array];
++    for (OPDStoreSourceConfig *c in self.sourceConfigs) {
++        if (c.builtin) [out addObject:c];
++    }
++    return out;
++}
++
++- (NSArray<OPDStoreSourceConfig *> *)customConfigs {
++    NSMutableArray<OPDStoreSourceConfig *> *out = [NSMutableArray array];
++    for (OPDStoreSourceConfig *c in self.sourceConfigs) {
++        if (!c.builtin) [out addObject:c];
++    }
++    return out;
++}
++
++- (NSArray<OPDStoreSourceConfig *> *)copiedConfigs {
++    NSMutableArray<OPDStoreSourceConfig *> *out = [NSMutableArray arrayWithCapacity:self.sourceConfigs.count];
++    for (OPDStoreSourceConfig *c in self.sourceConfigs) {
++        [out addObject:[c copy]];
++    }
++    return out;
 +}
 +
 +- (void)viewDidLoad {
@@ -144944,9 +145996,19 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +                                                                             style:UIBarButtonItemStylePlain
 +                                                                            target:self
 +                                                                            action:@selector(closeTapped)];
-+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
-+                                                                                           target:self
-+                                                                                           action:@selector(addTapped)];
++    [self updateRightAddButton];
++}
++
++- (void)updateRightAddButton {
++    if (self.addingCustomSource) {
++        UIActivityIndicatorView *sp = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
++        [sp startAnimating];
++        self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:sp];
++    } else {
++        self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
++                                                                                               target:self
++                                                                                               action:@selector(addTapped)];
++    }
 +}
 +
 +- (void)closeTapped {
@@ -144954,8 +146016,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +}
 +
 +- (void)addTapped {
-+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"添加软件源"
-+                                                                   message:@"输入兼容 AltStore / SideStore 格式的软件源链接（JSON）。"
++    if (self.addingCustomSource) return;
++    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"添加自定义软件源"
++                                                                   message:@"输入软件源链接，支持常见应用源及开源项目发布页地址。"
 +                                                            preferredStyle:UIAlertControllerStyleAlert];
 +    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
 +        tf.placeholder = @"https://example.com/apps.json";
@@ -144980,36 +146043,97 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +        [self showSimpleAlertTitle:@"链接格式无效" message:@"请输入以 https:// 或 http:// 开头的软件源地址。"];
 +        return;
 +    }
-+    if ([self.sourceURLs containsObject:norm]) {
-+        [self showSimpleAlertTitle:@"软件源已存在" message:@"该软件源已在列表中。"];
-+        return;
++    for (OPDStoreSourceConfig *existing in self.sourceConfigs) {
++        if ([existing.url isEqualToString:norm]) {
++            [self showSimpleAlertTitle:@"软件源已存在" message:@"该软件源已在列表中，可直接通过开关启用。"];
++            return;
++        }
 +    }
 +    NSURL *url = [NSURL URLWithString:norm];
 +    if (!url) return;
 +
-+    self.navigationItem.rightBarButtonItem.enabled = NO;
++    self.addingCustomSource = YES;
++    [self updateRightAddButton];
 +    __weak typeof(self) weakSelf = self;
-+    [[OPDControlClient sharedClient] fetchStoreSourceAtURL:url completion:^(OPDStoreSource * _Nullable src, NSString * _Nullable errMsg) {
++    [[OPDControlClient sharedClient] fetchStoreSourceAtURL:url fallbackName:nil completion:^(OPDStoreSource * _Nullable src, NSString * _Nullable errMsg) {
 +        __strong typeof(weakSelf) self = weakSelf;
 +        if (!self) return;
-+        self.navigationItem.rightBarButtonItem.enabled = YES;
++        self.addingCustomSource = NO;
++        [self updateRightAddButton];
 +        if (!src) {
 +            [self showSimpleAlertTitle:@"无法添加软件源" message:errMsg ?: @"未能解析该地址的应用列表。"];
 +            return;
 +        }
-+        [self.sourceURLs addObject:norm];
++        OPDStoreSourceConfig *cfg = OPDMakeCustomSourceConfig(norm, src.name);
++        if (!cfg) return;
++        src.sourceID = cfg.sourceID;
++        src.isCN = NO;
++        for (OPDStoreApp *a in src.apps) {
++            a.sourceID = cfg.sourceID;
++            a.isCN = NO;
++            a.sourceName = cfg.name;
++        }
++
++        [self.sourceConfigs addObject:cfg];
 +        NSMutableDictionary *loaded = [self.loadedSources mutableCopy];
-+        loaded[norm] = src;
++        loaded[cfg.sourceID] = src;
 +        self.loadedSources = loaded;
 +        NSMutableDictionary *errs = [self.sourceErrors mutableCopy];
-+        [errs removeObjectForKey:norm];
++        [errs removeObjectForKey:cfg.sourceID];
 +        self.sourceErrors = errs;
-+        OPDSaveSourceURLs(self.sourceURLs, nil);
++
++        OPDSaveStoreSourceConfigs(self.sourceConfigs, nil);
 +        [self.tableView reloadData];
-+        if (self.onSourcesChanged) {
-+            self.onSourcesChanged([self.sourceURLs copy], src);
++        if (self.onConfigsChanged) {
++            self.onConfigsChanged([self copiedConfigs], src, nil, NO);
 +        }
 +    }];
++}
++
++- (void)onSourceSwitchChanged:(UISwitch *)sender {
++    NSInteger idx = sender.tag;
++    if (idx < 0 || (NSUInteger)idx >= self.sourceConfigs.count) return;
++    OPDStoreSourceConfig *cfg = self.sourceConfigs[(NSUInteger)idx];
++    cfg.enabled = sender.isOn;
++    OPDSaveStoreSourceConfigs(self.sourceConfigs, nil);
++    if (cfg.enabled) {
++        NSMutableSet *loading = [self.loadingIDs mutableCopy];
++        [loading addObject:cfg.sourceID];
++        self.loadingIDs = loading;
++    }
++    [self refreshVisibleSourceCellsInPlace];
++    if (self.onConfigsChanged) {
++        self.onConfigsChanged([self copiedConfigs], nil, cfg.enabled ? cfg.sourceID : nil, NO);
++    }
++}
++
++- (void)confirmResetDefaults {
++    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"恢复默认软件源？"
++                                                                   message:@"将恢复内置的 9 个默认软件源开关状态，并清除已添加的自定义软件源。"
++                                                            preferredStyle:UIAlertControllerStyleAlert];
++    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
++    __weak typeof(self) weakSelf = self;
++    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
++        (void)action;
++        __strong typeof(weakSelf) self = weakSelf;
++        if (!self) return;
++        NSString *cacheDir = OPDDefaultStoreCacheDirectory();
++        for (OPDStoreSourceConfig *c in self.sourceConfigs) {
++            if (!c.builtin) {
++                OPDRemoveCachedStoreSourceInDirectory(c.sourceID, cacheDir);
++            }
++        }
++        NSArray<OPDStoreSourceConfig *> *fresh = OPDResetStoreSourceConfigs(nil);
++        self.sourceConfigs = [NSMutableArray arrayWithCapacity:fresh.count];
++        for (OPDStoreSourceConfig *c in fresh) {
++            [self.sourceConfigs addObject:[c copy]];
++        }
++        [self.tableView reloadData];
++        if (self.onConfigsChanged) {
++            self.onConfigsChanged([self copiedConfigs], nil, nil, YES);
++        }
++    }]];
++    [self presentViewController:alert animated:YES completion:nil];
 +}
 +
 +- (void)showSimpleAlertTitle:(NSString *)title message:(NSString *)msg {
@@ -145018,70 +146142,113 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    [self presentViewController:a animated:YES completion:nil];
 +}
 +
++- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
++    (void)tableView;
++    return 3; // 0: Built-in, 1: Custom, 2: Reset
++}
++
 +- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-+    (void)tableView; (void)section;
-+    return (NSInteger)MAX((NSUInteger)1, self.sourceURLs.count);
++    (void)tableView;
++    if (section == 0) return (NSInteger)[self builtinConfigs].count;
++    if (section == 1) return (NSInteger)MAX((NSUInteger)1, [self customConfigs].count);
++    if (section == 2) return 1;
++    return 0;
++}
++
++- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
++    (void)tableView;
++    if (section == 0) return @"内置软件源";
++    if (section == 1) return @"自定义软件源";
++    return nil;
 +}
 +
 +- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-+    (void)tableView; (void)section;
-+    return @"向左滑动任意软件源可移除。所有软件源链接仅保存在本机。";
++    (void)tableView;
++    if (section == 0) return @"内置软件源可直接通过右侧开关启用或停用；聚合源应用数较多，默认关闭，可按需开启。";
++    if (section == 1) return @"向左滑动自定义软件源可删除。所有软件源设置仅保存在本机。";
++    return nil;
 +}
 +
 +- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-+    if (self.sourceURLs.count == 0) {
++    if (indexPath.section == 2) {
++        static NSString *const kResetId = @"ResetCell";
++        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kResetId];
++        if (!cell) {
++            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:kResetId];
++        }
++        cell.textLabel.text = @"恢复默认源";
++        cell.textLabel.textColor = [UIColor systemRedColor];
++        cell.textLabel.textAlignment = NSTextAlignmentCenter;
++        cell.textLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightMedium];
++        cell.accessoryView = nil;
++        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
++        return cell;
++    }
++
++    if (indexPath.section == 1 && [self customConfigs].count == 0) {
 +        UITableViewCell *empty = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
 +        empty.selectionStyle = UITableViewCellSelectionStyleNone;
-+        empty.textLabel.text = @"尚未添加软件源";
++        empty.textLabel.text = @"尚未添加自定义软件源";
 +        empty.textLabel.textColor = [UIColor secondaryLabelColor];
-+        empty.detailTextLabel.text = @"点按右上角「+」添加软件源链接";
++        empty.detailTextLabel.text = @"点按右上角「+」添加自定义软件源链接";
 +        empty.detailTextLabel.textColor = [UIColor tertiaryLabelColor];
 +        return empty;
 +    }
-+    static NSString *const kCellId = @"SourceCell";
++
++    NSArray<OPDStoreSourceConfig *> *list = (indexPath.section == 0) ? [self builtinConfigs] : [self customConfigs];
++    OPDStoreSourceConfig *cfg = list[(NSUInteger)indexPath.row];
++    NSUInteger globalIdx = [self.sourceConfigs indexOfObjectIdenticalTo:cfg];
++
++    static NSString *const kCellId = @"SourceToggleCell";
 +    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kCellId];
 +    if (!cell) {
 +        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:kCellId];
 +        cell.selectionStyle = UITableViewCellSelectionStyleNone;
++        cell.textLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
++        cell.detailTextLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightRegular];
++        cell.detailTextLabel.numberOfLines = 2;
 +    }
-+    NSString *urlStr = self.sourceURLs[(NSUInteger)indexPath.row];
-+    OPDStoreSource *src = self.loadedSources[urlStr];
-+    NSString *err = self.sourceErrors[urlStr];
-+    if (src) {
-+        cell.textLabel.text = [NSString stringWithFormat:@"%@ (%lu 款应用)", src.name, (unsigned long)src.apps.count];
-+        cell.detailTextLabel.text = urlStr;
-+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-+    } else if (err.length) {
-+        cell.textLabel.text = urlStr;
-+        cell.detailTextLabel.text = [NSString stringWithFormat:@"加载失败：%@", err];
-+        cell.detailTextLabel.textColor = [UIColor systemOrangeColor];
-+    } else {
-+        cell.textLabel.text = urlStr;
-+        cell.detailTextLabel.text = @"等待刷新…";
-+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-+    }
++
++    [self configureSourceCell:cell forConfig:cfg globalIndex:globalIdx syncSwitch:YES];
 +    return cell;
++}
++
++- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
++    [tableView deselectRowAtIndexPath:indexPath animated:YES];
++    if (indexPath.section == 2) {
++        [self confirmResetDefaults];
++    }
 +}
 +
 +- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
 +trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
 +    (void)tableView;
-+    if (self.sourceURLs.count == 0) return nil;
++    if (indexPath.section != 1) return nil;
++    NSArray<OPDStoreSourceConfig *> *customs = [self customConfigs];
++    if ((NSUInteger)indexPath.row >= customs.count) return nil;
++    OPDStoreSourceConfig *target = customs[(NSUInteger)indexPath.row];
++
 +    __weak typeof(self) weakSelf = self;
 +    UIContextualAction *del = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
 +                                                                      title:@"删除"
 +                                                                    handler:^(UIContextualAction *action, UIView *sourceView, void (^completionHandler)(BOOL)) {
 +        (void)action; (void)sourceView;
 +        __strong typeof(weakSelf) self = weakSelf;
-+        if (!self || (NSUInteger)indexPath.row >= self.sourceURLs.count) {
++        if (!self) {
 +            completionHandler(NO);
 +            return;
 +        }
-+        [self.sourceURLs removeObjectAtIndex:(NSUInteger)indexPath.row];
-+        OPDSaveSourceURLs(self.sourceURLs, nil);
++        NSUInteger idx = [self.sourceConfigs indexOfObjectIdenticalTo:target];
++        if (idx == NSNotFound) {
++            completionHandler(NO);
++            return;
++        }
++        OPDRemoveCachedStoreSourceInDirectory(target.sourceID, OPDDefaultStoreCacheDirectory());
++        [self.sourceConfigs removeObjectAtIndex:idx];
++        OPDSaveStoreSourceConfigs(self.sourceConfigs, nil);
 +        [self.tableView reloadData];
-+        if (self.onSourcesChanged) {
-+            self.onSourcesChanged([self.sourceURLs copy], nil);
++        if (self.onConfigsChanged) {
++            self.onConfigsChanged([self copiedConfigs], nil, nil, NO);
 +        }
 +        completionHandler(YES);
 +    }];
@@ -145266,6 +146433,16 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +        srcLbl.textColor = [UIColor secondaryLabelColor];
 +        [infoStack addArrangedSubview:srcLbl];
 +    }
++    if (self.app.versionDate.length) {
++        NSString *dateDisplay = (self.app.versionDate.length >= 10)
++            ? [self.app.versionDate substringToIndex:10]
++            : self.app.versionDate;
++        UILabel *dateLbl = [[UILabel alloc] init];
++        dateLbl.text = [NSString stringWithFormat:@"更新日期：%@", dateDisplay];
++        dateLbl.font = [UIFont systemFontOfSize:13.5];
++        dateLbl.textColor = [UIColor secondaryLabelColor];
++        [infoStack addArrangedSubview:dateLbl];
++    }
 +
 +    UILabel *descLbl = [[UILabel alloc] init];
 +    descLbl.text = self.app.localizedDescription.length ? self.app.localizedDescription : @"暂无应用简介。";
@@ -145298,21 +146475,34 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +#pragma mark - OPDStoreViewController
 +
++static const NSUInteger kOPDMaxIconEnrichLookups = 20u;
++static const NSUInteger kOPDMaxSourceSizeForIconEnrich = 100u;
++
 +@interface OPDStoreViewController () <UITableViewDataSource, UITableViewDelegate, UISearchResultsUpdating, UISearchBarDelegate, UIDocumentPickerDelegate>
++@property (nonatomic, strong) OPDStoreScopeBar *scopeBar;
 +@property (nonatomic, strong) UITableView *tableView;
 +@property (nonatomic, strong) UIRefreshControl *refreshControl;
 +@property (nonatomic, strong) UISearchController *searchController;
 +
-+@property (nonatomic, strong) NSMutableArray<NSString *> *sourceURLs;
++@property (nonatomic, strong) NSMutableArray<OPDStoreSourceConfig *> *sourceConfigs;
 +@property (nonatomic, strong) NSMutableDictionary<NSString *, OPDStoreSource *> *loadedSources;
++@property (nonatomic, strong) NSMutableSet<NSString *> *freshSyncedSourceIDs;
++@property (nonatomic, strong) NSMutableSet<NSString *> *loadingSourceIDs;
 +@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *sourceErrors;
-+@property (nonatomic, strong) NSArray<OPDStoreApp *> *allSourceApps;
++@property (nonatomic, copy) NSString *selectedScopeKey;
++@property (nonatomic, strong) NSArray<OPDStoreApp *> *scopedSourceApps;
 +@property (nonatomic, strong) NSArray<OPDStoreApp *> *filteredApps;
++@property (nonatomic, assign) NSUInteger filterGeneration;
++@property (nonatomic, strong) dispatch_queue_t filterQueue;
++@property (nonatomic, strong) dispatch_queue_t cacheQueue;
++@property (nonatomic, assign) BOOL pendingIncrementalReload;
++@property (nonatomic, weak) OPDSourceManagerViewController *presentedSourceManager;
 +
 +@property (nonatomic, strong) NSArray<OPDStoreApp *> *catalogApps;
 +@property (nonatomic, copy, nullable) NSString *catalogQueriedTerm;
 +@property (nonatomic, assign) BOOL catalogLoading;
 +@property (nonatomic, strong) NSMutableSet<NSString *> *iconLookedUpBundles;
++@property (nonatomic, assign) NSUInteger iconEnrichCount;
 +
 +@property (nonatomic, strong, nullable) OPDInstallOperation *activeInstallOp;
 +@property (nonatomic, copy, nullable) NSString *activeInstallKey;
@@ -145333,10 +146523,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    self.title = @"应用商店";
 +    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
 +
-+    self.sourceURLs = [OPDLoadSavedSourceURLs(nil) mutableCopy];
++    self.sourceConfigs = [OPDLoadStoreSourceConfigs(nil) mutableCopy];
 +    self.loadedSources = [NSMutableDictionary dictionary];
++    self.freshSyncedSourceIDs = [NSMutableSet set];
++    self.loadingSourceIDs = [NSMutableSet set];
 +    self.sourceErrors = [NSMutableDictionary dictionary];
-+    self.allSourceApps = @[];
++    self.selectedScopeKey = kOPDScopeAll;
++    self.scopedSourceApps = @[];
 +    self.filteredApps = @[];
 +    self.catalogApps = @[];
 +    self.iconLookedUpBundles = [NSMutableSet set];
@@ -145344,6 +146537,19 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    self.bannerState = OPDInstallBannerHidden;
 +    self.bannerTitle = @"";
 +    self.bannerStage = @"";
++    self.filterQueue = dispatch_queue_create("org.unixnu.opdcontrol.storefilter", DISPATCH_QUEUE_SERIAL);
++    self.cacheQueue = dispatch_queue_create("org.unixnu.opdcontrol.storecache", DISPATCH_QUEUE_SERIAL);
++
++    self.scopeBar = [[OPDStoreScopeBar alloc] initWithFrame:CGRectZero];
++    self.scopeBar.translatesAutoresizingMaskIntoConstraints = NO;
++    __weak typeof(self) weakSelf = self;
++    self.scopeBar.onSelectKey = ^(NSString *key) {
++        __strong typeof(weakSelf) self = weakSelf;
++        if (!self) return;
++        self.selectedScopeKey = key;
++        [self rebuildAppLists];
++    };
++    [self.view addSubview:self.scopeBar];
 +
 +    self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
 +    self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -145362,7 +146568,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    self.tableView.refreshControl = self.refreshControl;
 +
 +    [NSLayoutConstraint activateConstraints:@[
-+        [self.tableView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
++        [self.scopeBar.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
++        [self.scopeBar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
++        [self.scopeBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
++        [self.scopeBar.heightAnchor constraintEqualToConstant:46.0],
++
++        [self.tableView.topAnchor constraintEqualToAnchor:self.scopeBar.bottomAnchor],
 +        [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
 +        [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
 +        [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
@@ -145372,15 +146583,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    self.searchController.obscuresBackgroundDuringPresentation = NO;
 +    self.searchController.searchResultsUpdater = self;
 +    self.searchController.searchBar.delegate = self;
-+    self.searchController.searchBar.placeholder = @"搜索已添加的应用或查询 iPad 应用目录";
++    self.searchController.searchBar.placeholder = @"搜索软件源应用或查询 iPad 应用目录";
 +    self.navigationItem.searchController = self.searchController;
 +    self.navigationItem.hidesSearchBarWhenScrolling = NO;
 +    self.definesPresentationContext = YES;
 +
 +    [self updateNavBarItems];
-+    if (self.sourceURLs.count > 0) {
-+        [self reloadAllSources];
-+    }
++    [self updateScopeBarItems];
++    [self hydrateCachedSourcesThenRefresh];
 +}
 +
 +- (void)viewDidAppear:(BOOL)animated {
@@ -145393,8 +146603,16 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    }
 +}
 +
++- (NSArray<OPDStoreSourceConfig *> *)enabledSourceConfigs {
++    NSMutableArray<OPDStoreSourceConfig *> *out = [NSMutableArray array];
++    for (OPDStoreSourceConfig *c in self.sourceConfigs) {
++        if (c.enabled) [out addObject:c];
++    }
++    return out;
++}
++
 +- (void)updateNavBarItems {
-+    if (self.sourceURLs.count == 0) {
++    if ([self enabledSourceConfigs].count == 0) {
 +        // Avoid duplicating primary actions already shown in the empty-state card.
 +        self.navigationItem.rightBarButtonItems = nil;
 +        return;
@@ -145410,73 +146628,240 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    self.navigationItem.rightBarButtonItems = @[importBtn, sourcesBtn];
 +}
 +
-+#pragma mark - Source Loading & Filtering
++- (void)updateScopeBarItems {
++    NSArray<OPDStoreSourceConfig *> *enabled = [self enabledSourceConfigs];
++    NSMutableArray<OPDStoreScopeItem *> *items = [NSMutableArray array];
++
++    OPDStoreScopeItem *allItem = [[OPDStoreScopeItem alloc] init];
++    allItem.key = kOPDScopeAll;
++    allItem.title = @"全部";
++    [items addObject:allItem];
++
++    BOOL hasCN = NO;
++    for (OPDStoreSourceConfig *c in enabled) {
++        if (c.isCN) {
++            hasCN = YES;
++            break;
++        }
++    }
++    if (hasCN) {
++        OPDStoreScopeItem *cnItem = [[OPDStoreScopeItem alloc] init];
++        cnItem.key = kOPDScopeCN;
++        cnItem.title = @"中文源";
++        [items addObject:cnItem];
++    }
++
++    BOOL selectedStillValid = [self.selectedScopeKey isEqualToString:kOPDScopeAll] ||
++                              (hasCN && [self.selectedScopeKey isEqualToString:kOPDScopeCN]);
++    for (OPDStoreSourceConfig *c in enabled) {
++        OPDStoreScopeItem *it = [[OPDStoreScopeItem alloc] init];
++        it.key = c.sourceID;
++        it.title = c.name;
++        [items addObject:it];
++        if ([self.selectedScopeKey isEqualToString:c.sourceID]) {
++            selectedStillValid = YES;
++        }
++    }
++    if (!selectedStillValid) {
++        self.selectedScopeKey = kOPDScopeAll;
++    }
++    [self.scopeBar setItems:items selectedKey:self.selectedScopeKey];
++}
++
++- (void)stampSource:(OPDStoreSource *)src withConfig:(OPDStoreSourceConfig *)cfg {
++    src.sourceID = cfg.sourceID;
++    src.isCN = cfg.isCN;
++    if (cfg.builtin && cfg.name.length) {
++        src.name = cfg.name;
++    }
++    NSString *displayName = src.name.length ? src.name : cfg.name;
++    for (OPDStoreApp *app in src.apps) {
++        app.sourceID = cfg.sourceID;
++        app.isCN = cfg.isCN;
++        app.sourceName = displayName;
++    }
++}
++
++#pragma mark - Disk Cache Hydration & Source Loading
++
++- (void)hydrateCachedSourcesThenRefresh {
++    NSArray<OPDStoreSourceConfig *> *enabled = [self enabledSourceConfigs];
++    if (enabled.count == 0) {
++        [self rebuildAppLists];
++        return;
++    }
++    NSString *cacheDir = OPDDefaultStoreCacheDirectory();
++    NSMutableArray<OPDStoreSourceConfig *> *snapshot = [NSMutableArray arrayWithCapacity:enabled.count];
++    for (OPDStoreSourceConfig *c in enabled) {
++        [snapshot addObject:[c copy]];
++    }
++    __weak typeof(self) weakSelf = self;
++    dispatch_async(self.cacheQueue, ^{
++        NSMutableDictionary<NSString *, OPDStoreSource *> *hydrated = [NSMutableDictionary dictionary];
++        for (OPDStoreSourceConfig *c in snapshot) {
++            OPDStoreSource *cached = OPDLoadCachedStoreSourceInDirectory(c.sourceID, cacheDir);
++            if (cached) {
++                hydrated[c.sourceID] = cached;
++            }
++        }
++        dispatch_async(dispatch_get_main_queue(), ^{
++            __strong typeof(weakSelf) self = weakSelf;
++            if (!self) return;
++            BOOL applied = NO;
++            for (OPDStoreSourceConfig *c in snapshot) {
++                OPDStoreSource *cached = hydrated[c.sourceID];
++                if (cached && ![self.freshSyncedSourceIDs containsObject:c.sourceID]) {
++                    [self stampSource:cached withConfig:c];
++                    self.loadedSources[c.sourceID] = cached;
++                    applied = YES;
++                }
++            }
++            if (applied) {
++                [self rebuildAppLists];
++                [self notifyPresentedSourceManager];
++            }
++            [self reloadAllSources];
++        });
++    });
++}
++
++- (void)scheduleIncrementalRebuild {
++    if (self.pendingIncrementalReload) return;
++    self.pendingIncrementalReload = YES;
++    __weak typeof(self) weakSelf = self;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
++        __strong typeof(weakSelf) self = weakSelf;
++        if (!self) return;
++        self.pendingIncrementalReload = NO;
++        [self rebuildAppLists];
++        [self notifyPresentedSourceManager];
++    });
++}
++
++- (void)notifyPresentedSourceManager {
++    if (self.presentedSourceManager) {
++        [self.presentedSourceManager updateLoadedSources:self.loadedSources
++                                              loadingIDs:self.loadingSourceIDs
++                                            sourceErrors:self.sourceErrors];
++    }
++}
++
++- (void)fetchSingleSourceConfig:(OPDStoreSourceConfig *)cfg
++                 completionHook:(void (^ _Nullable)(void))completionHook {
++    NSURL *url = [NSURL URLWithString:cfg.url];
++    if (!url) {
++        if (completionHook) completionHook();
++        return;
++    }
++    OPDStoreSourceConfig *cfgCopy = [cfg copy];
++    NSString *sid = cfgCopy.sourceID;
++    [self.loadingSourceIDs addObject:sid];
++    [self notifyPresentedSourceManager];
++
++    NSString *cacheDir = OPDDefaultStoreCacheDirectory();
++    __weak typeof(self) weakSelf = self;
++    [[OPDControlClient sharedClient] fetchStoreSourceAtURL:url
++                                              fallbackName:cfgCopy.name
++                                                completion:^(OPDStoreSource * _Nullable src, NSString * _Nullable errMsg) {
++        __strong typeof(weakSelf) self = weakSelf;
++        if (self) {
++            [self.loadingSourceIDs removeObject:sid];
++            if (src) {
++                [self stampSource:src withConfig:cfgCopy];
++                self.loadedSources[sid] = src;
++                [self.freshSyncedSourceIDs addObject:sid];
++                [self.sourceErrors removeObjectForKey:sid];
++                dispatch_async(self.cacheQueue, ^{
++                    (void)OPDSaveCachedStoreSourceInDirectory(src, sid, cacheDir);
++                });
++                [self enrichMissingIconsForSource:src];
++            } else {
++                self.sourceErrors[sid] = errMsg ?: @"加载失败";
++            }
++            [self scheduleIncrementalRebuild];
++        }
++        if (completionHook) completionHook();
++    }];
++}
 +
 +- (void)reloadAllSources {
 +    [self updateNavBarItems];
-+    if (self.sourceURLs.count == 0) {
-+        [self.loadedSources removeAllObjects];
++    [self updateScopeBarItems];
++    NSArray<OPDStoreSourceConfig *> *enabled = [self enabledSourceConfigs];
++    if (enabled.count == 0) {
++        [self.loadingSourceIDs removeAllObjects];
 +        [self.sourceErrors removeAllObjects];
 +        [self rebuildAppLists];
 +        [self.refreshControl endRefreshing];
++        [self notifyPresentedSourceManager];
 +        return;
 +    }
 +
-+    NSArray<NSString *> *urlsSnapshot = [self.sourceURLs copy];
 +    dispatch_group_t grp = dispatch_group_create();
-+    for (NSString *urlStr in urlsSnapshot) {
-+        NSURL *url = [NSURL URLWithString:urlStr];
-+        if (!url) continue;
++    for (OPDStoreSourceConfig *cfg in enabled) {
 +        dispatch_group_enter(grp);
-+        __weak typeof(self) weakSelf = self;
-+        [[OPDControlClient sharedClient] fetchStoreSourceAtURL:url completion:^(OPDStoreSource * _Nullable src, NSString * _Nullable errMsg) {
-+            __strong typeof(weakSelf) self = weakSelf;
-+            if (self) {
-+                if (src) {
-+                    self.loadedSources[urlStr] = src;
-+                    [self.sourceErrors removeObjectForKey:urlStr];
-+                    [self enrichMissingIconsForSource:src];
-+                } else {
-+                    self.sourceErrors[urlStr] = errMsg ?: @"加载失败";
-+                }
-+            }
++        [self fetchSingleSourceConfig:cfg completionHook:^{
 +            dispatch_group_leave(grp);
 +        }];
 +    }
++    [self.tableView reloadData];
++
 +    __weak typeof(self) weakSelf = self;
 +    dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
 +        __strong typeof(weakSelf) self = weakSelf;
 +        if (!self) return;
++        self.pendingIncrementalReload = NO;
 +        [self.refreshControl endRefreshing];
 +        [self rebuildAppLists];
++        [self notifyPresentedSourceManager];
 +    });
 +}
 +
 +- (void)enrichMissingIconsForSource:(OPDStoreSource *)src {
++    // Guard performance: skip huge repos (which already provide iconURLs) and cap total lookups per session.
++    if (src.apps.count > kOPDMaxSourceSizeForIconEnrich) return;
++    if (self.iconEnrichCount >= kOPDMaxIconEnrichLookups) return;
++
 +    for (OPDStoreApp *app in src.apps) {
++        if (self.iconEnrichCount >= kOPDMaxIconEnrichLookups) break;
 +        if (app.iconURL.length || !app.bundleIdentifier.length) continue;
 +        if ([self.iconLookedUpBundles containsObject:app.bundleIdentifier]) continue;
 +        [self.iconLookedUpBundles addObject:app.bundleIdentifier];
++        self.iconEnrichCount += 1;
 +        NSString *bid = [app.bundleIdentifier copy];
 +        __weak typeof(self) weakSelf = self;
 +        [[OPDControlClient sharedClient] lookupIconURLForBundleID:bid completion:^(NSString * _Nullable iconURL) {
 +            __strong typeof(weakSelf) self = weakSelf;
 +            if (!self || !iconURL.length) return;
 +            app.iconURL = iconURL;
-+            [self.tableView reloadData];
++            for (UITableViewCell *cell in self.tableView.visibleCells) {
++                if ([cell isKindOfClass:[OPDStoreAppCell class]]) {
++                    OPDStoreAppCell *appCell = (OPDStoreAppCell *)cell;
++                    if ([appCell.representedBundleID isEqualToString:bid]) {
++                        [appCell applyFetchedIconURL:iconURL];
++                    }
++                }
++            }
 +        }];
 +    }
 +}
 +
 +- (void)rebuildAppLists {
++    NSArray<OPDStoreSourceConfig *> *enabled = [self enabledSourceConfigs];
 +    NSMutableArray<OPDStoreApp *> *merged = [NSMutableArray array];
-+    for (NSString *urlStr in self.sourceURLs) {
-+        OPDStoreSource *src = self.loadedSources[urlStr];
++    for (OPDStoreSourceConfig *cfg in enabled) {
++        if ([self.selectedScopeKey isEqualToString:kOPDScopeCN] && !cfg.isCN) continue;
++        if (![self.selectedScopeKey isEqualToString:kOPDScopeAll] &&
++            ![self.selectedScopeKey isEqualToString:kOPDScopeCN] &&
++            ![self.selectedScopeKey isEqualToString:cfg.sourceID]) {
++            continue;
++        }
++        OPDStoreSource *src = self.loadedSources[cfg.sourceID];
 +        if (src.apps.count) {
 +            [merged addObjectsFromArray:src.apps];
 +        }
 +    }
-+    self.allSourceApps = merged;
++    self.scopedSourceApps = merged;
 +    [self applySearchFilter];
 +}
 +
@@ -145485,29 +146870,54 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
 +}
 +
-+- (void)applySearchFilter {
-+    NSString *q = [self currentSearchText];
-+    if (!q.length) {
-+        self.filteredApps = self.allSourceApps;
-+        self.catalogApps = @[];
-+        self.catalogQueriedTerm = nil;
-+    } else {
-+        NSMutableArray<OPDStoreApp *> *matched = [NSMutableArray array];
-+        for (OPDStoreApp *app in self.allSourceApps) {
-+            if ([app.name localizedCaseInsensitiveContainsString:q] ||
-+                [app.bundleIdentifier localizedCaseInsensitiveContainsString:q] ||
-+                [app.localizedDescription localizedCaseInsensitiveContainsString:q] ||
-+                [app.sourceName localizedCaseInsensitiveContainsString:q]) {
-+                [matched addObject:app];
-+            }
-+        }
-+        self.filteredApps = matched;
-+        if (self.catalogQueriedTerm && ![self.catalogQueriedTerm isEqualToString:q]) {
-+            self.catalogApps = @[];
-+            self.catalogQueriedTerm = nil;
++static NSArray<OPDStoreApp *> *filterStoreApps(NSArray<OPDStoreApp *> *apps, NSString *query) {
++    NSMutableArray<OPDStoreApp *> *matched = [NSMutableArray array];
++    for (OPDStoreApp *app in apps) {
++        if ([app.name rangeOfString:query options:NSCaseInsensitiveSearch].location != NSNotFound ||
++            [app.bundleIdentifier rangeOfString:query options:NSCaseInsensitiveSearch].location != NSNotFound ||
++            [app.localizedDescription rangeOfString:query options:NSCaseInsensitiveSearch].location != NSNotFound ||
++            [app.sourceName rangeOfString:query options:NSCaseInsensitiveSearch].location != NSNotFound) {
++            [matched addObject:app];
 +        }
 +    }
-+    [self.tableView reloadData];
++    return matched;
++}
++
++- (void)applySearchFilter {
++    self.filterGeneration += 1;
++    NSUInteger gen = self.filterGeneration;
++    NSString *q = [self currentSearchText];
++
++    if (!q.length) {
++        self.filteredApps = self.scopedSourceApps;
++        self.catalogApps = @[];
++        self.catalogQueriedTerm = nil;
++        [self.tableView reloadData];
++        return;
++    }
++
++    if (self.catalogQueriedTerm && ![self.catalogQueriedTerm isEqualToString:q]) {
++        self.catalogApps = @[];
++        self.catalogQueriedTerm = nil;
++    }
++
++    NSArray<OPDStoreApp *> *sourceList = self.scopedSourceApps;
++    if (sourceList.count <= 1500u) {
++        self.filteredApps = filterStoreApps(sourceList, q);
++        [self.tableView reloadData];
++        return;
++    }
++
++    __weak typeof(self) weakSelf = self;
++    dispatch_async(self.filterQueue, ^{
++        NSArray<OPDStoreApp *> *matched = filterStoreApps(sourceList, q);
++        dispatch_async(dispatch_get_main_queue(), ^{
++            __strong typeof(weakSelf) self = weakSelf;
++            if (!self || self.filterGeneration != gen) return;
++            self.filteredApps = matched;
++            [self.tableView reloadData];
++        });
++    });
 +}
 +
 +- (void)runITunesCatalogSearch:(NSString *)term {
@@ -145628,28 +147038,76 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +- (void)presentSourceManager {
 +    OPDSourceManagerViewController *mgr = [[OPDSourceManagerViewController alloc]
-+        initWithSourceURLs:self.sourceURLs
-+             loadedSources:self.loadedSources
-+              sourceErrors:self.sourceErrors];
++        initWithSourceConfigs:self.sourceConfigs
++                loadedSources:self.loadedSources
++                   loadingIDs:self.loadingSourceIDs
++                 sourceErrors:self.sourceErrors];
++    self.presentedSourceManager = mgr;
 +    __weak typeof(self) weakSelf = self;
-+    mgr.onSourcesChanged = ^(NSArray<NSString *> *urls, OPDStoreSource * _Nullable newlyFetched) {
++    mgr.onConfigsChanged = ^(NSArray<OPDStoreSourceConfig *> *configs,
++                             OPDStoreSource * _Nullable newlyFetched,
++                             NSString * _Nullable toggledOnSourceID,
++                             BOOL didReset) {
 +        __strong typeof(weakSelf) self = weakSelf;
 +        if (!self) return;
-+        self.sourceURLs = [urls mutableCopy];
-+        NSSet<NSString *> *activeSet = [NSSet setWithArray:self.sourceURLs];
++        self.sourceConfigs = [configs mutableCopy];
++
++        NSMutableSet<NSString *> *allIDs = [NSMutableSet set];
++        for (OPDStoreSourceConfig *c in self.sourceConfigs) {
++            [allIDs addObject:c.sourceID];
++        }
 +        for (NSString *k in [self.loadedSources.allKeys copy]) {
-+            if (![activeSet containsObject:k]) [self.loadedSources removeObjectForKey:k];
++            if (![allIDs containsObject:k]) [self.loadedSources removeObjectForKey:k];
 +        }
 +        for (NSString *k in [self.sourceErrors.allKeys copy]) {
-+            if (![activeSet containsObject:k]) [self.sourceErrors removeObjectForKey:k];
++            if (![allIDs containsObject:k]) [self.sourceErrors removeObjectForKey:k];
 +        }
-+        if (newlyFetched && newlyFetched.sourceURL.length) {
-+            self.loadedSources[newlyFetched.sourceURL] = newlyFetched;
-+            [self.sourceErrors removeObjectForKey:newlyFetched.sourceURL];
++        if (newlyFetched && newlyFetched.sourceID.length) {
++            self.loadedSources[newlyFetched.sourceID] = newlyFetched;
++            [self.freshSyncedSourceIDs addObject:newlyFetched.sourceID];
++            [self.sourceErrors removeObjectForKey:newlyFetched.sourceID];
++            NSString *cacheDir = OPDDefaultStoreCacheDirectory();
++            NSString *sid = [newlyFetched.sourceID copy];
++            dispatch_async(self.cacheQueue, ^{
++                (void)OPDSaveCachedStoreSourceInDirectory(newlyFetched, sid, cacheDir);
++            });
 +            [self enrichMissingIconsForSource:newlyFetched];
 +        }
++
 +        [self updateNavBarItems];
++        [self updateScopeBarItems];
 +        [self rebuildAppLists];
++
++        if (didReset) {
++            [self.sourceErrors removeAllObjects];
++            [self hydrateCachedSourcesThenRefresh];
++        } else if (toggledOnSourceID.length) {
++            for (OPDStoreSourceConfig *c in self.sourceConfigs) {
++                if ([c.sourceID isEqualToString:toggledOnSourceID] && c.enabled) {
++                    OPDStoreSourceConfig *cCopy = [c copy];
++                    if (!self.loadedSources[cCopy.sourceID]) {
++                        NSString *cacheDir = OPDDefaultStoreCacheDirectory();
++                        dispatch_async(self.cacheQueue, ^{
++                            OPDStoreSource *cached = OPDLoadCachedStoreSourceInDirectory(cCopy.sourceID, cacheDir);
++                            dispatch_async(dispatch_get_main_queue(), ^{
++                                __strong typeof(weakSelf) s2 = weakSelf;
++                                if (!s2) return;
++                                if (cached && ![s2.freshSyncedSourceIDs containsObject:cCopy.sourceID]) {
++                                    [s2 stampSource:cached withConfig:cCopy];
++                                    s2.loadedSources[cCopy.sourceID] = cached;
++                                    [s2 rebuildAppLists];
++                                    [s2 notifyPresentedSourceManager];
++                                }
++                                [s2 fetchSingleSourceConfig:cCopy completionHook:nil];
++                            });
++                        });
++                    } else {
++                        [self fetchSingleSourceConfig:cCopy completionHook:nil];
++                    }
++                    break;
++                }
++            }
++        }
 +    };
 +    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:mgr];
 +    nav.modalPresentationStyle = UIModalPresentationFormSheet;
@@ -145836,7 +147294,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    (void)tableView;
 +    if (section == [self bannerSectionIndex]) return 1;
 +    if (section == [self appsSectionIndex]) {
-+        if (self.sourceURLs.count == 0) return 1; // Empty hero card
++        if ([self enabledSourceConfigs].count == 0) return 1; // Empty hero card
 +        return (NSInteger)MAX((NSUInteger)1, self.filteredApps.count);
 +    }
 +    if (section == [self catalogSectionIndex]) {
@@ -145846,16 +147304,36 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    return 0;
 +}
 +
++- (NSString *)currentScopeDisplayTitle {
++    if ([self.selectedScopeKey isEqualToString:kOPDScopeAll]) return @"全部应用";
++    if ([self.selectedScopeKey isEqualToString:kOPDScopeCN]) return @"中文源应用";
++    for (OPDStoreSourceConfig *c in self.sourceConfigs) {
++        if ([c.sourceID isEqualToString:self.selectedScopeKey]) {
++            return c.name;
++        }
++    }
++    return @"软件源应用";
++}
++
 +- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
 +    (void)tableView;
 +    if (section == [self bannerSectionIndex]) return @"安装状态";
 +    if (section == [self appsSectionIndex]) {
-+        if (self.sourceURLs.count == 0) return nil;
++        if ([self enabledSourceConfigs].count == 0) return nil;
 +        NSString *q = [self currentSearchText];
 +        if (q.length) {
-+            return [NSString stringWithFormat:@"软件源匹配结果 (%lu)", (unsigned long)self.filteredApps.count];
++            return [NSString stringWithFormat:@"匹配结果 (%lu)", (unsigned long)self.filteredApps.count];
 +        }
-+        return [NSString stringWithFormat:@"软件源应用 (%lu)", (unsigned long)self.allSourceApps.count];
++        NSString *scopeTitle = [self currentScopeDisplayTitle];
++        if (self.loadingSourceIDs.count > 0) {
++            if (self.scopedSourceApps.count == 0) {
++                return [NSString stringWithFormat:@"%@ · 正在同步 %lu 个软件源…",
++                        scopeTitle, (unsigned long)self.loadingSourceIDs.count];
++            }
++            return [NSString stringWithFormat:@"%@ (%lu) · 正在更新 %lu 个源…",
++                    scopeTitle, (unsigned long)self.scopedSourceApps.count, (unsigned long)self.loadingSourceIDs.count];
++        }
++        return [NSString stringWithFormat:@"%@ (%lu)", scopeTitle, (unsigned long)self.scopedSourceApps.count];
 +    }
 +    if (section == [self catalogSectionIndex]) {
 +        return @"iPad 应用目录";
@@ -145865,13 +147343,18 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
 +    (void)tableView;
-+    if (section == [self appsSectionIndex] && self.sourceURLs.count > 0 && ![self currentSearchText].length) {
-+        if (self.sourceErrors.count > 0) {
-+            return [NSString stringWithFormat:@"已添加 %lu 个软件源（%lu 个加载异常，下拉可重试）。",
-+                    (unsigned long)self.sourceURLs.count, (unsigned long)self.sourceErrors.count];
++    NSArray<OPDStoreSourceConfig *> *enabled = [self enabledSourceConfigs];
++    if (section == [self appsSectionIndex] && enabled.count > 0 && ![self currentSearchText].length) {
++        NSUInteger errCount = 0;
++        for (OPDStoreSourceConfig *c in enabled) {
++            if (self.sourceErrors[c.sourceID].length) errCount += 1;
 +        }
-+        return [NSString stringWithFormat:@"已加载 %lu 个软件源，下拉列表可检查更新。",
-+                (unsigned long)self.sourceURLs.count];
++        if (errCount > 0) {
++            return [NSString stringWithFormat:@"已启用 %lu 个软件源（%lu 个暂未连上，下拉列表可重试或在「软件源」查看）。",
++                    (unsigned long)enabled.count, (unsigned long)errCount];
++        }
++        return [NSString stringWithFormat:@"已启用 %lu 个软件源，下拉列表可检查更新。",
++                (unsigned long)enabled.count];
 +    }
 +    return nil;
 +}
@@ -145891,7 +147374,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    }
 +
 +    if (indexPath.section == [self appsSectionIndex]) {
-+        if (self.sourceURLs.count == 0) {
++        if ([self enabledSourceConfigs].count == 0) {
 +            OPDStoreEmptyCell *cell = [tableView dequeueReusableCellWithIdentifier:@"EmptyCell" forIndexPath:indexPath];
 +            __weak typeof(self) weakSelf = self;
 +            cell.onImportTap = ^{ [weakSelf presentLocalIPAPicker]; };
@@ -145904,9 +147387,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +            msgCell.textLabel.textColor = [UIColor secondaryLabelColor];
 +            msgCell.textLabel.font = [UIFont systemFontOfSize:14.5];
 +            msgCell.textLabel.textAlignment = NSTextAlignmentCenter;
-+            msgCell.textLabel.text = [self currentSearchText].length
-+                ? @"当前软件源中未找到匹配应用"
-+                : @"正在加载软件源应用，或软件源暂无可安装条目";
++            if ([self currentSearchText].length) {
++                msgCell.textLabel.text = @"当前范围内未找到匹配应用";
++            } else if (self.loadingSourceIDs.count > 0) {
++                msgCell.textLabel.text = @"正在同步软件源应用，请稍候…";
++            } else {
++                msgCell.textLabel.text = @"当前软件源暂无可安装应用，下拉可重试";
++            }
 +            return msgCell;
 +        }
 +        OPDStoreApp *app = self.filteredApps[(NSUInteger)indexPath.row];
@@ -145960,7 +147447,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 +    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-+    if (indexPath.section == [self appsSectionIndex] && self.sourceURLs.count > 0 &&
++    if (indexPath.section == [self appsSectionIndex] && [self enabledSourceConfigs].count > 0 &&
 +        (NSUInteger)indexPath.row < self.filteredApps.count) {
 +        [self presentDetailForApp:self.filteredApps[(NSUInteger)indexPath.row]];
 +        return;
@@ -145980,7 +147467,7 @@ new file mode 100755
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/tools/ios/OPDControl/build_ipa.py
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,294 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: MIT
 +"""Build, ad-hoc sign, verify, and package tools/ios/OPDControl -> out/OPDControl.ipa.
@@ -146149,6 +147636,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +        },
 +        "NSAppTransportSecurity": {
 +            "NSAllowsLocalNetworking": True,
++            "NSAllowsArbitraryLoads": True,
 +        },
 +        "LSSupportsOpeningDocumentsInPlace": True,
 +        "CFBundleDocumentTypes": [
