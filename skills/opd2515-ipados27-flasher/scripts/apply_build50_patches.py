@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Verify, dry-run, clone, and atomically apply the Build #51.7 (or archived Build #51.3 / Build #50) pure-text patchset.
+"""Verify, dry-run, clone, and atomically apply the Build #69 (or archived Build #51.7 / #51.3 / #50) pure-text patchset.
 
 Strictly host-side and Python 3.9+ stdlib-only: never touches any connected device,
-never downloads Apple IPSWs or OPPO/Qualcomm firmware blobs, and verifies all 6 patch
+never downloads Apple IPSWs or OPPO/Qualcomm firmware blobs, and verifies all patch
 SHA-256 digests + zero-binary hygiene + pinned upstream base commits + `git apply --check`
-before modifying a single file on disk.
+(including cumulative multi-patch checks per target repo) before modifying a single file on disk.
 
 Modes:
-  --verify-only         Validate manifest.json, all 6 patch SHA-256s, UTF-8 & zero binary hunks.
+  --verify-only         Validate manifest.json, all patch SHA-256s, UTF-8 & zero binary hunks.
   --workspace DIR --dry-run
-                        Run --verify-only, verify all 6 pinned git base commits, and run
+                        Run --verify-only, verify all pinned git base commits, and run
                         `git apply --check` on every target repo without modifying files.
   --workspace DIR --apply
-                        Run the full --dry-run safety gate atomically first, then apply all 6
+                        Run the full --dry-run safety gate atomically first, then apply all
                         patches cleanly via `git apply`.
   --workspace DIR --clone --apply (or --dry-run)
                         Clone pinned upstream OPPO-Pad-Mini-macOS-Release + UniXNU + submodules
@@ -42,7 +42,7 @@ EXIT_USAGE = 2
 EXIT_SAFETY = 3
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_MANIFEST = SCRIPT_DIR.parents[2] / "patches" / "build51_7" / "manifest.json"
+DEFAULT_MANIFEST = SCRIPT_DIR.parents[2] / "patches" / "build69" / "manifest.json"
 
 BINARY_PATCH_RE = re.compile(
     r"^(?:GIT binary patch|Binary files .* differ)$", re.MULTILINE
@@ -191,7 +191,17 @@ def clone_pinned_workspace(
     """Clone pinned upstream OPPO-Pad-Mini-macOS-Release + UniXNU + submodules into workspace."""
     steps: List[str] = []
     errors: List[str] = []
-    by_rel = {str(p["target_relpath"]): p for p in doc["patches"]}
+    by_rel: Dict[str, Dict[str, Any]] = {}
+    for p in doc["patches"]:
+        rel = str(p["target_relpath"])
+        if rel in by_rel:
+            prev = by_rel[rel]
+            if str(prev["base_commit"]).lower() != str(p["base_commit"]).lower():
+                return False, steps, [
+                    f"Manifest has conflicting base_commit entries for target_relpath={rel!r}"
+                ]
+            continue
+        by_rel[rel] = p
     root_entry = by_rel.get(".")
     unixnu_entry = by_rel.get("work/UniXNU")
     if root_entry is None:
@@ -236,10 +246,12 @@ def clone_pinned_workspace(
         steps.append("Initialized pinned UniXNU submodules")
 
     # Verify every remaining patch target exists at its pinned commit; fetch+checkout if needed.
+    seen_rels = {".", "work/UniXNU"}
     for entry in doc["patches"]:
         rel = str(entry["target_relpath"])
-        if rel in (".", "work/UniXNU"):
+        if rel in seen_rels:
             continue
+        seen_rels.add(rel)
         tdir = resolve_target_dir(workspace, rel)
         expected = str(entry["base_commit"]).lower()
         if not tdir.is_dir():
@@ -252,6 +264,9 @@ def clone_pinned_workspace(
         cur = head_res.stdout.strip().lower() if head_res.returncode == 0 else ""
         if cur != expected:
             chk = run_git(["checkout", "--detach", expected], cwd=tdir)
+            if chk.returncode != 0:
+                run_git(["fetch", "--all", "--tags"], cwd=tdir, timeout=600)
+                chk = run_git(["checkout", "--detach", expected], cwd=tdir)
             if chk.returncode != 0:
                 errors.append(
                     f"[{entry['id']}] Could not check out {expected} in {tdir}: {(chk.stderr or chk.stdout).strip()}"
@@ -268,9 +283,10 @@ def check_workspace_and_patches(
     workspace: Path,
     results: List[Dict[str, Any]],
 ) -> Tuple[bool, List[str]]:
-    """Verify every target repo's exact base_commit and run `git apply --check`."""
+    """Verify every target repo's exact base_commit and run `git apply --check` (including cumulative multi-patch checks)."""
     patch_dir = manifest_path.parent
     errors: List[str] = []
+    by_tdir: Dict[Path, List[Tuple[str, Path, Dict[str, Any]]]] = {}
 
     for entry, rec in zip(doc["patches"], results):
         pid = str(entry["id"])
@@ -300,13 +316,30 @@ def check_workspace_and_patches(
             )
             continue
         rec["commit_match"] = True
+        by_tdir.setdefault(tdir, []).append((pid, pfile, rec))
 
-        chk_res = run_git(["apply", "--check", str(pfile)], cwd=tdir)
-        if chk_res.returncode != 0:
-            detail = (chk_res.stderr or chk_res.stdout).strip()
-            errors.append(f"[{pid}] git apply --check failed in {tdir}: {detail}")
+    # Run cumulative `git apply --check` per target repo so multi-patch repos
+    # (e.g., unixnu.patch + apple-auth-store.patch on work/UniXNU) are verified together.
+    for tdir, group in by_tdir.items():
+        if len(group) == 1:
+            pid, pfile, rec = group[0]
+            chk_res = run_git(["apply", "--check", str(pfile)], cwd=tdir)
+            if chk_res.returncode != 0:
+                detail = (chk_res.stderr or chk_res.stdout).strip()
+                errors.append(f"[{pid}] git apply --check failed in {tdir}: {detail}")
+                continue
+            rec["apply_check_ok"] = True
             continue
-        rec["apply_check_ok"] = True
+
+        # Check cumulatively in manifest order; if combined check fails, report exact offending patch(es).
+        comb_res = run_git(["apply", "--check", *[str(pf) for _, pf, _ in group]], cwd=tdir)
+        if comb_res.returncode == 0:
+            for _, _, rec in group:
+                rec["apply_check_ok"] = True
+        else:
+            detail = (comb_res.stderr or comb_res.stdout).strip()
+            ids = ", ".join(pid for pid, _, _ in group)
+            errors.append(f"[{ids}] cumulative git apply --check failed in {tdir}: {detail}")
 
     return len(errors) == 0, errors
 
@@ -335,13 +368,13 @@ def apply_all_patches(
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="Verify, dry-run, clone, and atomically apply the Build #50 pure-text patchset."
+        description="Verify, dry-run, clone, and atomically apply the Build #69 (or archived) pure-text patchset."
     )
     ap.add_argument(
         "--manifest",
         type=Path,
         default=DEFAULT_MANIFEST,
-        help=f"Path to Build #50 manifest.json (default: {DEFAULT_MANIFEST})",
+        help=f"Path to patchset manifest.json (default: {DEFAULT_MANIFEST})",
     )
     ap.add_argument(
         "--workspace",
@@ -358,7 +391,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--verify-only",
         action="store_true",
-        help="Verify manifest schema, all 6 patch SHA-256s, UTF-8, and zero binary hunks",
+        help="Verify manifest schema, all patch SHA-256s, UTF-8, and zero binary hunks",
     )
     mode.add_argument(
         "--dry-run",
@@ -368,7 +401,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--apply",
         action="store_true",
-        help="Atomically verify all 6 patches & base commits first, then apply all 6 via `git apply`",
+        help="Atomically verify all patches & base commits first, then apply all via `git apply`",
     )
     ap.add_argument(
         "--json",
@@ -392,7 +425,7 @@ def emit(payload: Dict[str, Any], as_json: bool) -> None:
             flags.append(f"check={rec.get('apply_check_ok')}")
         if "applied" in rec:
             flags.append(f"applied={rec.get('applied')}")
-        print(f"  - {rec['id']:16s} ({rec['patch']}): {' '.join(flags)}")
+        print(f"  - {rec['id']:22s} ({rec['patch']}): {' '.join(flags)}")
     for err in payload.get("errors", []):
         print(f"  ERROR: {err}", file=sys.stderr)
 

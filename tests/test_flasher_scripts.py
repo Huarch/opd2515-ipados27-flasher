@@ -1928,19 +1928,23 @@ class TestApplyBuild50Patches(unittest.TestCase):
             rc = apply_b50.main(argv)
         return rc, json.loads(buf.getvalue())
 
-    def test_verify_only_real_build51_7_and_archived_manifests(self):
-        # Default manifest is Build #51.7 (`patches/build51_7/manifest.json`)
+    def test_verify_only_real_build69_and_archived_manifests(self):
+        # Default manifest is Build #69 (`patches/build69/manifest.json`, 10 pure-text patches)
         rc, res = self._run_main_json(["--verify-only", "--json"])
         self.assertEqual(rc, apply_b50.EXIT_OK, res)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["build_id"], "b51_7-39367ec1")
-        self.assertEqual(len(res["patches"]), 6)
+        self.assertEqual(res["build_id"], "b69")
+        self.assertEqual(len(res["patches"]), 10)
         for rec in res["patches"]:
             self.assertTrue(rec["verified"], rec)
             self.assertEqual(rec["actual_sha256"], rec["expected_sha256"])
 
-        # Archived Build #51.3 and Build #50 manifests remain explicitly verifiable via --manifest
-        for rel_dir, expected_id in (("build51_3", "b51_3-a6f551bb"), ("build50", "b50-e062734a")):
+        # Archived Build #51.7, #51.3, and #50 manifests remain explicitly verifiable via --manifest
+        for rel_dir, expected_id in (
+            ("build51_7", "b51_7-39367ec1"),
+            ("build51_3", "b51_3-a6f551bb"),
+            ("build50", "b50-e062734a"),
+        ):
             arch_manifest = REPO_ROOT / "patches" / rel_dir / "manifest.json"
             rc_a, res_a = self._run_main_json(["--manifest", str(arch_manifest), "--verify-only", "--json"])
             self.assertEqual(rc_a, apply_b50.EXIT_OK, res_a)
@@ -1950,6 +1954,44 @@ class TestApplyBuild50Patches(unittest.TestCase):
             for rec in res_a["patches"]:
                 self.assertTrue(rec["verified"], rec)
                 self.assertEqual(rec["actual_sha256"], rec["expected_sha256"])
+
+    def test_multiple_patches_same_target_relpath_checked_and_applied(self):
+        """Two patches sharing one target_relpath (like unixnu + apple-auth-store) check & apply cleanly."""
+        with tempfile.TemporaryDirectory() as td:
+            ws, mpath, pdir = self._make_temp_patchset(Path(td))
+            sub_dir = ws / "work" / "sub"
+            doc = json.loads(mpath.read_text(encoding="utf-8"))
+            sub_base = doc["patches"][1]["base_commit"]
+            extra_patch = (
+                "diff --git a/vendored/auth.c b/vendored/auth.c\n"
+                "new file mode 100644\n"
+                "index 0000000..e69de29\n"
+                "--- /dev/null\n"
+                "+++ b/vendored/auth.c\n"
+                "@@ -0,0 +1,1 @@\n"
+                "+int auth_ok = 1;\n"
+            ).encode("utf-8")
+            (pdir / "sub_extra.patch").write_bytes(extra_patch)
+            doc["patches"].append({
+                "id": "sub-extra",
+                "patch": "sub_extra.patch",
+                "upstream_url": "https://example.invalid/sub.git",
+                "base_commit": sub_base,
+                "target_relpath": "work/sub",
+                "bytes": len(extra_patch),
+                "sha256": hashlib.sha256(extra_patch).hexdigest(),
+            })
+            mpath.write_text(json.dumps(doc), encoding="utf-8")
+
+            rc, res = self._run_main_json(
+                ["--manifest", str(mpath), "--workspace", str(ws), "--apply", "--json"]
+            )
+            self.assertEqual(rc, apply_b50.EXIT_OK, res)
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(res["patches"]), 3)
+            self.assertTrue(all(p["applied"] for p in res["patches"]))
+            self.assertEqual((sub_dir / "sub.c").read_text(encoding="utf-8"), "int x = 50;\n")
+            self.assertEqual((sub_dir / "vendored/auth.c").read_text(encoding="utf-8"), "int auth_ok = 1;\n")
 
     def test_dry_run_and_apply_on_temp_git_repos(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2061,12 +2103,18 @@ class TestSkillPackageHygiene(unittest.TestCase):
             self.assertTrue(sp.is_file(), f"Missing script {name}")
             self.assertTrue(os.access(sp, os.X_OK), f"Script not executable: {sp}")
 
-        # Hygiene check across entire repo (no binary files, no private LAN IPs, no local user home paths)
-        forbidden_patterns = [
+        # Hygiene check across entire repo (no binary files, no private LAN IPs, no local user home paths).
+        # Exported pure-source .patch files may include synthetic RFC1918 unit-test fixtures (e.g. 192.168.1.5)
+        # and Apple's standard /Users/Shared system path, so docs/scripts strictly forbid all 192.168.x.x/10.x.x.x
+        # while .patch files strictly forbid the lab subnet 192.168.0.x and any personal /Users/<name> or /home/<name>.
+        common_forbidden = [
+            re.compile(r"\b192\.168\.0\.\d+\b"),
+            re.compile(r"/Users/(?!Shared\b)[A-Za-z0-9_.-]+"),
+            re.compile(r"/home/[A-Za-z0-9_.-]+"),
+        ]
+        non_patch_forbidden = [
             re.compile(r"\b192\.168\.\d+\.\d+\b"),
             re.compile(r"\b10\.\d+\.\d+\.\d+\b"),
-            re.compile(r"/Users/[A-Za-z0-9_.-]+"),
-            re.compile(r"/home/[A-Za-z0-9_.-]+"),
         ]
         for path in REPO_ROOT.rglob("*"):
             if not path.is_file() or "__pycache__" in path.parts or ".git" in path.parts:
@@ -2076,7 +2124,8 @@ class TestSkillPackageHygiene(unittest.TestCase):
             if path.resolve() == Path(__file__).resolve():
                 continue
             text = raw.decode("utf-8", errors="ignore")
-            for pat in forbidden_patterns:
+            pats = common_forbidden if path.suffix == ".patch" else (common_forbidden + non_patch_forbidden)
+            for pat in pats:
                 self.assertIsNone(pat.search(text), f"Forbidden leak {pat.pattern!r} in {path}")
 
 

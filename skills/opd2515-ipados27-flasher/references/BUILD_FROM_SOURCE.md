@@ -1,35 +1,43 @@
-# Build #51.7 (`b51_7-39367ec1`) From Source — OPPO Pad Mini (OPD2515) iPadOS 27.0.1 (`24A446`)
+# Build #69 (`b69`) From Source — OPPO Pad Mini (OPD2515) iPadOS 27.0.1 (`24A446`)
 
-Reproduce our exact live-verified **Build #51.7 (`b51_7-39367ec1`)** kernel, drivers, `NativeAdrenoMetal.bundle`, and `p17` upgrade kit locally from pure-text source patches — with **zero Apple, OPPO, or Qualcomm binaries stored in this repository**. (Superseded `Build #51.3` `b51_3-a6f551bb` and `Build #50` `b50-e062734a` patchsets remain archived under `patches/build51_3/` and `patches/build50/`.)
+Reproduce our exact live-verified **Build #69 (`b69`)** kernel, drivers, `NativeAdrenoMetal.bundle`, and `p17` upgrade kit locally from pure-text source patches — with **zero Apple, OPPO, or Qualcomm binaries stored in this repository** (live silicon verified: **`1.17%` settled idle CPU, `36.4°C` SoC, `9.9 wakes/s` BT IRQ `-97.3%`, `0` crashes, `83/83` host tests PASS**). Superseded `Build #51.7`, `Build #51.3`, and `Build #50` patchsets remain archived under `patches/build51_7/`, `patches/build51_3/`, and `patches/build50/`.
 
 > **Compliance & Separation of Inputs**:
-> 1. **Pure-Text Patchset (`patches/build51_7/`)**: 6 UTF-8 unified patches (`0` binary hunks), retaining each upstream repository's SPDX license (`BSD-2-Clause-Patent` / `MIT`; see [`patches/build51_7/LICENSE.md`](../../../patches/build51_7/LICENSE.md)).
+> 1. **Pure-Text Patchset (`patches/build69/`)**: 10 UTF-8 unified patches (`0` binary hunks), retaining each upstream repository's SPDX license (`BSD-2-Clause-Patent` / `MIT`; see [`patches/build69/LICENSE.md`](../../../patches/build69/LICENSE.md)).
 > 2. **Official Apple IPSW (BYO-IPSW)**: Download iPadOS 27.0.1 (`24A446`, `iPad17,3` / `J820AP`) directly from Apple on your own build host.
 > 3. **Own-Device Hardware Firmware**: Extract GPU, Wi-Fi BDF, Iris 4 video decode, and factory-calibrated ADSP sensor registry blobs strictly read-only from your own rooted OPPO Pad Mini (`OPD2515` / `OP6548L1`) via [`extract_vendor_fw.py`](../scripts/extract_vendor_fw.py).
 > 4. **Local Personal Build Only**: Because linked kernel images incorporate `GPL-2.0-only` Qualcomm Iris driver code and Apple `24A446` prelink inputs, keep locally built `boot.img` / `kernel.macho` / `.gpuaddon` / `.trustcache` strictly for personal use on your own device and **never redistribute** them.
 
 ---
 
-## 1. Pinned Upstream Base Commits & Patchset (`patches/build51_7/`)
+## 1. Pinned Upstream Base Commits & Patchset (`patches/build69/`)
 
-All 6 patches in [`patches/build51_7/manifest.json`](../../../patches/build51_7/manifest.json) are pinned to exact 40-character upstream base commits:
+All 10 patches in [`patches/build69/manifest.json`](../../../patches/build69/manifest.json) are pinned to exact 40-character upstream base commits:
 
 | # | Patch File | Upstream Repository | Pinned Base Commit | Target Path in Workspace | Upstream License |
 |---|---|---|---|---|---|
 | 1 | `opd2515-release.patch` | `https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release.git` | `a37fbc5ac46bce28b51e70884ec14977ab74fd40` (`a37fbc5`) | `.` | `BSD-2-Clause-Patent` |
 | 2 | `unixnu.patch` | `https://github.com/GuangYiDing/UniXNU.git` | `d04083801401a720873e8facd3d19a2195b94182` (`d040838`) | `work/UniXNU` | `BSD-2-Clause-Patent` (`patches/mesa/*`: `MIT`) |
 | 3 | `adreno-metal.patch` | `https://github.com/GuangYiDing/AdrenoMetal.git` | `3259f3a09f7381f622c9a093380e07234a4061d7` | `work/UniXNU/drivers/AdrenoMetal` | `MIT` |
-| 4 | `gop-framebuffer.patch` | `https://github.com/UniXNU/GopFramebuffer.git` | `2bb3503f0d6206a14011abe5104448e82700f19d` | `work/UniXNU/drivers/GopFramebuffer` | `BSD-2-Clause-Patent` |
-| 5 | `software-aes.patch` | `https://github.com/UniXNU/SoftwareAES.git` | `e060206f9128b40569edf12b46991828fa4633d3` | `work/UniXNU/drivers/SoftwareAES` | `BSD-2-Clause-Patent` |
-| 6 | `xnu-prelink.patch` | `https://github.com/GuangYiDing/XnuPrelink.git` | `13de59f8d644a3748385f6f0757e0cb9cf4ba52f` | `work/UniXNU/kits/XnuPrelink` | `BSD-2-Clause-Patent` |
+| 4 | `adreno740.patch` | `https://github.com/UniXNU/Adreno740.git` | `fabdf173f4de125f4e5d09c961539658694e95f6` | `work/UniXNU/drivers/Adreno740` | `MIT` |
+| 5 | `gop-framebuffer.patch` | `https://github.com/UniXNU/GopFramebuffer.git` | `2bb3503f0d6206a14011abe5104448e82700f19d` | `work/UniXNU/drivers/GopFramebuffer` | `BSD-2-Clause-Patent` |
+| 6 | `software-aes.patch` | `https://github.com/UniXNU/SoftwareAES.git` | `e060206f9128b40569edf12b46991828fa4633d3` | `work/UniXNU/drivers/SoftwareAES` | `BSD-2-Clause-Patent` |
+| 7 | `xnu-prelink.patch` | `https://github.com/GuangYiDing/XnuPrelink.git` | `13de59f8d644a3748385f6f0757e0cb9cf4ba52f` | `work/UniXNU/kits/XnuPrelink` | `BSD-2-Clause-Patent` |
+| 8 | `air-nir.patch` | `https://github.com/UniXNU/AirNir.git` | `b356371a74cd158c2902f4886f373ebb0f833a36` | `work/UniXNU/kits/AirNir` | `MIT` |
+| 9 | `apple-keystore-state.patch` | `https://github.com/UniXNU/AppleKeyStoreState.git` | `309cf58559f4671cc8541c9375440801a698c671` | `work/UniXNU/drivers/AppleKeyStoreState` | `BSD-2-Clause-Patent` |
+| 10 | `apple-auth-store.patch` | `https://github.com/UniXNU/AppleAuthStore.git` (vendored into `work/UniXNU`) | `d04083801401a720873e8facd3d19a2195b94182` (`d040838`) | `work/UniXNU` (`kits/AppleAuthStore`) | `BSD-2-Clause-Patent` |
 
-What each patch carries for Build #51.7:
-- **`opd2515-release.patch`**: `board/opd2515/board.toml` (`ipados-27.0.1-24A446` overrides, `text_fixups`, `kernel_args`), `opd2515_ipados27_defconfig`, `patches/xnu-ipados27/*`, `patches/xnu/{0009,0041,0042,0053,0054,0070..0086}` (upstream UFS parallel/coherent/AH8 + dev-assertion strip), OPD2515 kernel drivers: Display/DPU/OLED sleep-wake + 2.0 ms ALS wake, GPU DCVS OPP 13 `975 MHz` boot floor + 3.4× 195 MHz cold-wake/fast-ramp fix + 200 ms idle floor + 40/240 ms split IFPC + `SurfaceGenTable`, unthrottled charging thermal balance (`43°C`), 4.0 s momentum scroll & 28–120 Hz `fastSwap`, GT9966 19 MHz / 17.1 MHz SPI + ~170 ms anti-touch baseline self-healing + HBP rank-1 OLED beat CMR + `smoothLevel=1`, `IrisSession`/`VtHost` YouTube AV1 seamless playback fix (no mid-video auto-skip), single-pass 4-strip SWAR-CCM 30 fps kernel ISP + Virtual UVC 30 fps pacing fix + DW9800W 11-step directional CDAF & oneshot-to-CAF auto-resume + Rear SC1320CS fine-gain `0x3e07` register fix (`0x3e06=0x00`) + damped 50 Hz anti-banding AE (`10 ms` quantization + 15% band hysteresis), Wi-Fi/AWDL/BT/Audio/Buttons/Sensors, `Opd2515BootPolicy.c`, `opd-debugd`, `OPDControl.ipa` source, and 64/64 ASan/UBSan host unit tests (`camera_host_test` 20/20, `touch_host_test` 23/23, `touch_eval_bench` 24/24, `power_host_test`).
-- **`unixnu.patch`**: iPadOS 27 `scripts/appsync/{BacklightMode.m,appinst.m,build.py}`, `scripts/unixnu/devicetree.py`, `patches/xnu-12377/native-4k-shared-region-slide.patch`, `tests/macos/test_software_aes_selectors.py`, and 6 Mesa Turnip patches (A8xx disjoint tile cull, autotune GMEM small MSAA transient, Darwin BO cache VA & unlocked evict, lazy pipeline cache, surface lock waits, and Fix A no disk-cache echo on load, registered in `scripts/data/adreno-compiler-inputs.json`).
-- **`adreno-metal.patch`**: Render-server (`backboardd`) dedicated dual-core async Vulkan encode thread (inline encode kept for non-render-server apps), iPadOS desktop wallpaper fix (`METAL2VULKAN_HONEST_SAMPLES=0` on `!TARGET_OS_OSX`, preserving `supportsTextureSampleCount:4`), default `CI_ENABLE_MPS=0` on iPadOS (69.3× faster `CIBoxBlur`), `0101-runtime-surface-lock-waits-and-write-access.patch`, `nmb-cache-publish` exponential backoff, single-ring `waitUntilScheduled` fast path, `WeatherXr10Format.h`, and `OpdCameraBuiltInShim.h` (blocking no-ANE Espresso/Vision/ANODv5 neural burn in `cameracaptured`: `88.4°C -> 37.6°C`).
-- **`gop-framebuffer.patch`**: `NativeLatchSchedule.h` & `NativeLegacyDisplay.cpp` (`120 Hz` latch scheduling, swap/display-watch pacing, OLED wake-flash defer-to-CoreBrightness).
-- **`software-aes.patch`**: `NativeAES.cpp` (`24A446` FairPlay UID1 selector coverage & ARMv8 crypto updates).
+What each patch carries for Build #69 (all Build #50–#51.7 optimizations plus Build #52–#69 upgrades):
+- **`opd2515-release.patch`**: `board/opd2515/board.toml` (`ipados-27.0.1-24A446` native 2x Approach A profile, `text_fixups`, `kernel_args`), `opd2515_ipados27_defconfig`, `patches/xnu-ipados27/0050..0064` (App Store/Auth `0056`, AirDrop `0058`, `sched-daemon-ecore` `0059`, Skywalk RX stats `0060`, Thermal/Audio-EQ/DPU live control sysctls `0061`–`0063`, 0-button `efisp` tail-store Android switch `0064`), `PE_builtin_boot_args[]` iPadOS promoted defaults (`sched-daemon-ecore=1 dpu-hw-vblank=1 ufs-qd=31 bt_irq=3`, zero `unixnu.toml` bytes spent), `GuangYiDing#410` DPU SMMU `SCTLR.HUPCF` transient fault recovery, `GuangYiDing#412` Bluetooth QUP2 SE6 SPI 310 hardware UART IRQ wake (`bt_irq=3`, `-97.3%` idle BT wakeups), `GuangYiDing#422` BOE XN254 ESD `0x0a` panel watchdog (default-off), `GuangYiDing#471` internal UFS RootFS (`MNT_REMOVABLE=0`), `GuangYiDing#480` ADSP AudioPD stale `mapHandle` invalidation & spin survival + default Warm vocal speaker EQ, revived `gpu deadline` latch anchor fallback, AGX `SurfaceGenTable` 160-write Flex decoupling & alias peer promotion (`unsc=0, bad=0, cap=0, peer ovf=0`), `VtHost` HEIF tile probe cleanup (`unk=0`), `tools/ios/OPDControl`, `tools/android/opd-switch*` (0-button APK & KSU module), and 83 ASan/UBSan + Python host suites.
+- **`unixnu.patch`**: iPadOS 27 `scripts/appsync/*`, `scripts/build-apple-auth-store.py`, AirDrop/CoreFP/Music-Bridge sources, `scripts/build-adreno-metal-bridge.py` (`0001..0111`), and **66** Mesa Turnip patches (including Method 21 Flex ABI, pulled vertex stride, A8xx disjoint tile cull, GMEM MSAA transient, Darwin BO cache, lazy pipeline cache, surface lock waits, and no disk-cache echo on load).
+- **`adreno-metal.patch`**: Render-server async Vulkan encode, `CI_ENABLE_MPS=0` (69.3× `CIBoxBlur`), `OpdCameraBuiltInShim.h` (`88.4°C -> 37.6°C`), `0105` GLVM OpenGL ES AIR & `TextureSwizzleWithWrites` fix (`Camera.app` / WeChat / Douyin under `agx-gles=1`), `0109` render-stage threadgroup barrier/fence, `0110` + `NativeMetalTexture.rs` 1:1 Depth/Stencil-only `m2v-memoryless` (true zero-DRAM GMEM depth/stencil while keeping Color `RenderBox` / `SpringBoard` programmable blending cleanly on `Private`), `0111` AIR SCCP fast-path, `m2v-memoryless` iPadOS default-ON policy, and `NBDeviceMethods -targetDeviceArchitecture` (`MTLAssetUpgraderD` `SIGABRT` fix).
+- **`adreno740.patch`**: `NativeAdrenoABI.h` Method 21 `SubmitManifestFlex` ABI definitions (`NativeAdrenoMethodSubmitManifestFlex`, `NativeAdrenoAbiMaxFlexBuffers=32`, `NativeAdrenoAbiMaxFlexAccesses=160`, `NativeAdrenoAbiSubmitManifestFlexHdr`) shared by `Opd2515AgxAccelerator.cpp` and Mesa Turnip.
+- **`gop-framebuffer.patch`**: `NativeLatchSchedule.h` & `NativeLegacyDisplay.cpp` (`120 Hz` latch scheduling, VRR/Film30 pacing, OLED wake-flash defer-to-CoreBrightness).
+- **`software-aes.patch`**: `NativeAES.cpp` (`24A446` FairPlay `0xbb8` UID-derived selector eliminating `FairPlayCryptoUtilities.cpp:233 status == -22`, keeping `GID0`/`GID1` strictly refused, plus ARMv8 crypto updates).
 - **`xnu-prelink.patch`**: `fileset_layout.py` & `24A446` OPD2515 fileset symbol fixtures.
+- **`air-nir.patch`**: `AirNir` shader frontend fixes (`air.mad.*`).
+- **`apple-keystore-state.patch`**: `AppleKeyStoreState` iPadOS 27 keybag, passcode policy, and hardware ref-key support.
+- **`apple-auth-store.patch`**: Pure-text `AppleAuthStore` (Anisette / NAC / SAP / Compat / FairPlayPager) sources for native App Store / Apple ID support (`0` proprietary binaries).
 
 ---
 
@@ -55,20 +63,20 @@ What each patch carries for Build #51.7:
 
 ## 3. Step-by-Step Local Build Flow
 
-### Step 1 — Verify, Clone Pinned Upstreams & Apply All 6 Patches
+### Step 1 — Verify, Clone Pinned Upstreams & Apply All 10 Patches
 
 Run from the root of this `opd2515-ipados27-flasher` repository using [`apply_build50_patches.py`](../scripts/apply_build50_patches.py) (stdlib-only, Python 3.9+):
 
 ```bash
-# 1a. Offline integrity + zero-binary verification of all 6 patches in patches/build51_7/ (default)
+# 1a. Offline integrity + zero-binary verification of all 10 patches in patches/build69/ (default)
 python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py --verify-only --json
 
 # 1b. If you ALREADY have a clean pinned checkout at <dir>, dry-run check without modifying files:
 python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py \
   --workspace <dir> --dry-run --json
 
-# 1c. Recommended (fresh build): clone all 6 pinned upstreams + UniXNU submodules into a new/empty <dir>,
-#     atomically run the full SHA-256 + commit + `git apply --check` gate, then apply all 6 patches:
+# 1c. Recommended (fresh build): clone all pinned upstreams + UniXNU submodules into a new/empty <dir>,
+#     atomically run the full SHA-256 + commit + cumulative `git apply --check` gate, then apply all 10 patches:
 python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py \
   --workspace <dir> --clone --apply --json
 ```
@@ -133,7 +141,7 @@ Decrypt the `24A446` rootfs (`OS`) and `Cryptex1,SystemOS` `.dmg.aea` images loc
 
 ### Step 4 — Build iPadOS 27 GPU Plugin (`Turnip` + `NativeAdrenoMetal.bundle`), Runtime Addon & Owner TrustCache
 
-Build the `arm64e` iPadOS 27 Vulkan/Metal graphics stack (`ios27` target — automatically applies all 38 pinned Mesa patches in `scripts/data/adreno-compiler-inputs.json`, including `turnip-no-disk-cache-echo-on-load.patch`, and 4K-signs every Mach-O with `--pagesize 4096`):
+Build the `arm64e` iPadOS 27 Vulkan/Metal graphics stack (`ios27` target — automatically applies all **66** pinned Mesa patches in `scripts/data/adreno-compiler-inputs.json` and `0001..0111` `metal2vulkan` patches, and 4K-signs every Mach-O with `--pagesize 4096`):
 
 ```bash
 cd <dir>/work/UniXNU
@@ -249,28 +257,30 @@ Then proceed directly to **Workflow 2** (`setup_dualboot_p17.py`) or **Workflow 
 
 Builders mixing configs from older community forks often hit avoidable stutter, high thermals, or slow CoreImage blurs. Double-check every item below:
 
-| Pitfall / Setting | Correct Build #50 Requirement | Why It Matters |
+| Pitfall / Setting | Correct Build #69 Requirement | Why It Matters |
 |---|---|---|
+| **`PE_builtin_boot_args[]` promoted defaults** | `sched-daemon-ecore=1 dpu-hw-vblank=1 ufs-qd=31 bt_irq=3` + Depth/Stencil `m2v-memoryless` + Warm EQ (`audio-eq=warm`) are built-in on Build #69 (`0` `unixnu.toml` bytes spent). | Keeps `unixnu.toml` `args` safely `< 1020 B` (`1018 B` with all 7 App Store / AirDrop / GLES / Music / VRR flags); explicit `=0` / `audio-eq=stock` in `unixnu.toml` always overrides. |
 | **`gpuprobe=215`** | Keep **`gpuprobe=215`** (`0x07 \| 0x10 ACD \| 0x40 GPU+HTW LLCC \| 0x80 CPUSS LLCC`; keep `0x20` ACTLR **OFF**). | Bit `0x10` enables GMU `HFI_FEATURE_ACD` + AOP QMP voltage-droop protection and **requires cold GMU boot** (cannot be hot-toggled after boot). Dropping bit `0x10` (e.g., `gpuprobe=199` or `7`) degrades sustained frequency/thermal stability. |
-| **`opd-disable-ca-async=1`** | **Do NOT set `opd-disable-ca-async=1`.** | That flag comes from unrelated older community forks and is not part of Build #50. Build #50 uses `dpu-scanout=2 vsync=120 vsync-fixed=1 ca-triple-buffer=1` together with `gop-framebuffer.patch` + `adreno-metal.patch` (`CA_FORCE_TRIPLE_BUFFERED_LATENCY` + single-ring FIFO `waitUntilScheduled` fast path). |
-| **`ci-mps=0` without `adreno-metal.patch`** | **Apply `adreno-metal.patch`** and rebuild `NativeAdrenoMetal.bundle` for `ios27`. | Upstream `AdrenoMetal` did not default `CI_ENABLE_MPS=0` on iPadOS. Build #50's `adreno-metal.patch` sets `CI_ENABLE_MPS=0` by default on `!TARGET_OS_OSX` (`overwrite=0`, override via `ci-mps=1`), accelerating `CIBoxBlur r=25` from `578.41 ms → 8.34 ms` (**69.3×**) and stopping CoreImage/MPS UI lag. |
-| **Core iPadOS 27 `unixnu.toml` args** | Keep `fb-bgra=1 fb-half=2 tu-cb=0 dpu-scanout=2 vsync=120 vsync-fixed=1 ca-triple-buffer=1 awdl=1 lite=1` (plus `opd-stage7=2 opd-fastchg=61 touchprobe=2 touchmode=1 buttons=1`). | Matches [unixnu.toml.template](../resources/unixnu.toml.template). Omit `fb-10bit=1` (unless debugging with `--allow-10bit`), omit macOS Boot Guard keys (`fallback`, `max_failures`, `boot_guard_platform`), keep `[ui] scale = 4`, and keep `args < 1020` bytes. |
+| **`opd-disable-ca-async=1`** | **Do NOT set `opd-disable-ca-async=1`.** | That flag comes from unrelated older community forks. Build #69 uses `dpu-scanout=2 vsync=120 vsync-fixed=1 ca-triple-buffer=1` together with `gop-framebuffer.patch` + `adreno-metal.patch` (`CA_FORCE_TRIPLE_BUFFERED_LATENCY` + single-ring FIFO `waitUntilScheduled` fast path). |
+| **`ci-mps=0` without `adreno-metal.patch`** | **Apply `adreno-metal.patch`** and rebuild `NativeAdrenoMetal.bundle` for `ios27`. | Build #69's `adreno-metal.patch` sets `CI_ENABLE_MPS=0` and Depth/Stencil-only `METAL2VULKAN_MEMORYLESS=1` by default on `!TARGET_OS_OSX`, fixes GLVM GLES2 AIR (`0105`), adds `targetDeviceArchitecture`, and accelerates `CIBoxBlur r=25` **69.3×**. |
+| **Core iPadOS 27 `unixnu.toml` args** | Keep `fb-bgra=1 fb-half=2 tu-cb=0 dpu-scanout=2 vsync=120 vsync-fixed=1 ca-triple-buffer=1 awdl=1 lite=1` (plus optional `ios-auth-compat=1 ios-store-compat=1 airdrop-compat=1 agx-gles=1 music-bridge=1 unixnu-fp-pager=1 dpu-vrr=1` = `1018 B`). | Matches [unixnu.toml.template](../resources/unixnu.toml.template). Omit `fb-10bit=1` (unless debugging with `--allow-10bit`), omit macOS Boot Guard keys (`fallback`, `max_failures`, `boot_guard_platform`), keep `[ui] scale = 4`, and keep `args < 1020` bytes. |
 | **4K page signing & TrustCache** | Sign every custom Mach-O with `codesign --pagesize 4096` and match CDHashes 1:1 in `owner-trust.bundle`. | iPadOS 27 on OPD2515 runs a 4 KiB page kernel (`CONFIG_XNU_ARM64_16K_PAGES=n`). Missing or 16K-signed CDHashes cause silent AMFI `SIGKILL` of `NativeAdrenoMetal`, `libvulkan_freedreno.dylib`, or helper daemons. |
-| **iPadOS 27 camera opt-outs** | Default Build #50 suppresses ANE-less `BWBackgroundBlurNode`/`PTEffect`/`RingLight`/`LensSmudge` Espresso pipelines and `Camera.app` CPU Quagga churn. | Optional debug overrides if needed: `opd-camera-qr=1` (re-enable `Camera.app` QR), `opd-camera-video-effects=1`, or `opd-camera-gpu-metadata=1`. External USB-C webcams are never altered. |
-| **Migrating from `ShengUfs` (`Max1ne-Caulfield` Wave 4+5) to Build #50 (`disk1: errno 16`)** | **Do NOT run `data-reset=1` before backing up Wave 4+5 data!** Check `p16` size (`>= 20 GiB + DataSeed + 1 GiB`, i.e., `>= 149.004 GiB` for a `128 GiB` seed) and `usbcon` (`OPD2515-DATA` / `NativeRamBlock`). | `ShengUfs` (`native-ufs-root=1`) anchors `SHNGDATA` from the **tail** of `p16` (`p16.last + 1 - 1 GiB - windowBlocks`), whereas Build #50 `Opd2515RootWindows` (`ufsprobe=1 data-persist=2`) anchors `SHNGDATA` from the **head** (`p16.first + 20 GiB`, with `1 GiB` tail guard). When the offset or `scratch-data.img` `seedHash` differs (or `p16 < 149.004 GiB` for 128 GiB), `NativeRamBlock` refuses to overwrite foreign data (`state=7 Kept` or `state=4 window too small`); because `> 2 GiB` (`isBig`) seeds have no volatile RAM fallback, `disk1s1` mounts read-only from the seed and every write returns `kIOReturnNotReady` (`errno 16 / EBUSY`). Running `data-reset=1` initializes Build #50's `[+20 GiB .. -1 GiB]` window and **will overwrite** overlapping Wave 4+5 `SHNGDATA` blocks. |
+| **iPadOS 27 camera opt-outs** | Default Build #69 suppresses ANE-less `BWBackgroundBlurNode`/`PTEffect`/`RingLight`/`LensSmudge` Espresso pipelines and `Camera.app` CPU Quagga churn. | Optional debug overrides if needed: `opd-camera-qr=1` (re-enable `Camera.app` QR), `opd-camera-video-effects=1`, or `opd-camera-gpu-metadata=1`. External USB-C webcams are never altered. |
+| **Migrating from `ShengUfs` (`Max1ne-Caulfield` Wave 4+5) to Build #69 (`disk1: errno 16`)** | **Do NOT run `data-reset=1` before backing up Wave 4+5 data!** Check `p16` size (`>= 20 GiB + DataSeed + 1 GiB`, i.e., `>= 149.004 GiB` for a `128 GiB` seed) and `usbcon` (`OPD2515-DATA` / `NativeRamBlock`). | `ShengUfs` (`native-ufs-root=1`) anchors `SHNGDATA` from the **tail** of `p16` (`p16.last + 1 - 1 GiB - windowBlocks`), whereas Build #69 `Opd2515RootWindows` (`ufsprobe=1 data-persist=2`) anchors `SHNGDATA` from the **head** (`p16.first + 20 GiB`, with `1 GiB` tail guard). When the offset or `scratch-data.img` `seedHash` differs (or `p16 < 149.004 GiB` for 128 GiB), `NativeRamBlock` refuses to overwrite foreign data (`state=7 Kept` or `state=4 window too small`); because `> 2 GiB` (`isBig`) seeds have no volatile RAM fallback, `disk1s1` mounts read-only from the seed and every write returns `kIOReturnNotReady` (`errno 16 / EBUSY`). Running `data-reset=1` initializes Build #69's `[+20 GiB .. -1 GiB]` window and **will overwrite** overlapping Wave 4+5 `SHNGDATA` blocks. |
 
 ---
 
 ## 5. Live Post-Boot Telemetry Verification (`usbcon`)
 
-With `usbcon=1` active, connect a data USB-C cable to your Mac and open the CDC-ACM serial console (`/dev/cu.usbmodem*`) to verify every Build #50 subsystem directly from the running kernel:
+With `usbcon=1` active, connect a data USB-C cable to your Mac and open the CDC-ACM serial console (`/dev/cu.usbmodem*`) to verify every Build #69 subsystem directly from the running kernel:
 
-| `usbcon` Command | What to Verify on a Healthy Build #50 Boot |
+| `usbcon` Command | What to Verify on a Healthy Build #69 Boot |
 |---|---|
-| `status` | Overall boot state, display scanout active, power & subsystem health. |
-| `fb5c` | `dpu-scanout=2` direct flips incrementing (`cpu=0`), clean 120 Hz latch PLL, minimal `dSlow8` waits (`backboardd` slow frames `~0.45%`). |
-| `gpu ifpc` | Split `hybrid-40/240ms` IFPC active; static lit-screen idle still collapses to `~50–90%` IFPC while active UI / 30–120 Hz video & Camera stay out of 195 MHz cold-starts. |
-| `gpu agx` | `SurfaceGenTable` active with zero global alias wipes (`aliasZ` clean) and healthy AGX submit/wait counts. |
-| `thermal gov` | `profile=bal`, NTC `ntc=1`, `<= 39.9°C` stays uncapped (`eff=d0:23/3322MHz d1:20/3437MHz`, `pressure=0`), `>= 44°C` throttles cleanly. |
-| `touch perf` | GT9966 `17.1 MHz` (`19 MHz` cap) SPI active (`spi_us ~ 1.7 ms`), `tear=0`, anti-touch boot-grip dead zones self-heal in ~170 ms and unlock `fast > 0`. |
-| `uvc` / `cam status` | Single-pass 4-strip SWAR-CCM kernel ISP (`isp=...us/4t`), steady 30 fps preview cadence, 50 Hz quantized exposure (`960/1920/2880` Rear / `750/1500/2250` Front) with smooth `0x3e07` fine gain and Rear CDAF lock (`dac=290..820`). |
+| `status` / `reboot status` | Overall boot state; `efisp_switch: probed=1 efisp=1 cur=unixnu` ready for 0-button `reboot android`. |
+| `fb` / `dpu vblank status` / `dpu vrr status` | `fb` prints `fb5c` (`dpu-scanout=2` direct flips `cpu=0`, `latch ov=0`), `HUPCF` CB3 (`FSR=0x400`), `optin=1 attached=1 storm=0`, `vrr=1 film=1 hwVb=1`. |
+| `gpu` / `gpu deadline` | `gpu` reports idle `ifpc=1 (100%)` (`0 MHz`, `0` faults); `gpu deadline` reports revived `taken > 0`, `boost/raised > 0`. |
+| `gpu agx` | `SurfaceGenTable` `peer=0/512(ovf=0)`, `man bad=0 inc=0 rm=0x0`, `cpulock=1 refused=0`. |
+| `bt irq` | `mode=3 wanted=3 rc=0x0`, `line 342` 1:1 with `taken`, `lost=0 late=0 doubt=0 gaveUp=0 overruns=0`, steady idle `~10 wakes/s`. |
+| `ufs status` | `qd=31 irq=1`, `to=0 resets=0 failed=0`, `/` & `AppCryptex` internal UFS (`MNT_REMOVABLE=0`). |
+| `audio` / `rproc audio` / `video status` | `eq=warm stereo=1`, ADSP AudioPD `run=1 errs=0 rec=0/0`, `video` `unk=0`. |
+| `thermal gov` / `touch perf` | `profile=bal`, `soc_temp ~36°C` settled idle (`~1.2%` CPU); GT9966 `17.1 MHz` SPI (`tear=0`). |
