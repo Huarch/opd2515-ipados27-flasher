@@ -41,12 +41,14 @@ What each patch carries for Build #72 (all Build #50–#70 optimizations plus Bu
 
 ---
 
-## 2. Host Prerequisites (Apple Silicon macOS)
+## 2. Host Prerequisites (Apple Silicon macOS — or Mac-less Cloud Build Below)
+
+> **No physical Mac? (Windows / Linux users)**: Jump directly to **[Section 2A — 没有 Mac 的 Windows / Linux 云端构建装机方案（私有 GitHub Actions + 本地生成 14.67 GiB 根镜像）](#2a-没有-mac-的-windows--linux-云端构建装机方案私有-github-actions--本地生成-1467-gib-根镜像)** right below Section 2.
 
 - **Host OS & SDKs**: Apple Silicon Mac (macOS 15+) with full **Xcode** installed (`xcode-select -s /Applications/Xcode.app`, providing both `iphoneos` and `macosx` SDKs) and **≥ 55 GB** free disk space for first-time IPSW decryption + XNU/Mesa/Rust builds.
 - **Core CLI & Cross-Build Toolchain**:
   ```bash
-  brew install python@3.12 llvm lld zstd mtools dtc cmake unifdef android-platform-tools blacktop/tap/ipsw
+  brew install python@3.12 llvm lld openssl@3 zstd mtools dtc cmake unifdef android-platform-tools blacktop/tap/ipsw
   ```
   > **Python version note**: The flasher/patcher scripts in this repository run on Python 3.9+ (stdlib only), whereas `work/UniXNU/unixnu` requires **Python ≥ 3.11** (for stdlib `tomllib`). Put Homebrew Python and LLVM ahead on `PATH` when building:
   > ```bash
@@ -58,6 +60,63 @@ What each patch carries for Build #72 (all Build #50–#70 optimizations plus Bu
   rustup toolchain install 1.98.0 --profile minimal --component rust-src
   ```
   (`scripts/build-adreno-metal-bridge.py` invokes `cargo +1.98.0 -Z build-std=std,panic_unwind` for `arm64e-apple-ios` with `RUSTC_BOOTSTRAP=1`.)
+
+---
+
+## 2A. 没有 Mac 的 Windows / Linux 云端构建装机方案（私有 GitHub Actions + 本地生成 14.67 GiB 根镜像）
+
+如果你只有 **Windows** 或 **Linux** 电脑、没有实体 Apple Silicon Mac，可以使用本仓库内置的工作流模板 [`skills/opd2515-ipados27-flasher/resources/private-personal-build.yml`](../resources/private-personal-build.yml) 在你自己的**私有 GitHub 仓库**中调用 `macos-26` Runner 完成云端编译，同时在本地 Windows / Linux 电脑上一键流式生成 `14.672 GiB` 的 `SHNGROOT v2` 根镜像：
+
+1. **导入为个人私有仓库（Private Import）并放置工作流文件**：
+   - 打开 [`https://github.com/new/import`](https://github.com/new/import)，在源仓库 URL 填入 `https://github.com/aigogogo123/opd2515-ipados27-flasher.git`，将 Visibility 设为 **`Private`**。
+   - 在你的私有仓库中将模板启用为 `.github/workflows/private-personal-build.yml`（二选一）：
+     - **纯浏览器网页操作（无需本地配 Git）**：在私有仓库主页点击 **`Add file` → `Create new file`**，路径输入 `.github/workflows/private-personal-build.yml`，粘贴 [`skills/opd2515-ipados27-flasher/resources/private-personal-build.yml`](../resources/private-personal-build.yml) 的全部内容，点击 **`Commit changes`**。
+     - **Git CLI 一行启用**：
+       ```bash
+       mkdir -p .github/workflows && cp skills/opd2515-ipados27-flasher/resources/private-personal-build.yml .github/workflows/ && git add .github/workflows && git commit -m "ci: enable private build" && git push
+       ```
+   - **安全门禁说明**：工作流仅支持手动 `workflow_dispatch` 触发，并在第 1 步同时校验 `github.event.repository.private == "true"` 与 `gh api repos/<owner>/<repo> --jq '.private'`；任何公开仓库都会立即 `exit 1` 拒绝构建。编译产物仅限你自己的平板个人使用，严禁公开分发。
+2. **在 Windows / Linux 上提取本机固件并上传到私有仓库 Release**：
+   - 将已解锁 BL 且已 Root 的 **OPPO Pad Mini（`OPD2515` / `OP6548L1`）** 开机进入 Android 并连上 USB，运行只读提取脚本：
+     ```bash
+     python skills/opd2515-ipados27-flasher/scripts/extract_vendor_fw.py \
+       --mode build --out ./vendor-fw-build --dry-run
+
+     python skills/opd2515-ipados27-flasher/scripts/extract_vendor_fw.py \
+       --mode build --out ./vendor-fw-build
+     ```
+   - 确认 `./vendor-fw-build` 下包含全部 7 个本机文件（`gpu-firmware/gen80900_{gmu.bin,sqe.fw,zap.mbn}`、`wifi-bdf/{bdwlan.elf,regdb.bin}`、`video-firmware/vpu40_1v.mbn`、`sensors-registry/sensors_registry.bin`），将整个 `./vendor-fw-build` 打包为 `opd2515-my-fw.zip` 或 `opd2515-my-fw.tar.gz`。
+   - 在你自己的**私有仓库**中创建 Private Release，Tag 填 `my-device-fw`，上传该压缩包（或留空 `firmware_release_tag`，改用私有仓库 Secrets `OPD2515_FIRMWARE_URL` + 可选 `OPD2515_FIRMWARE_AUTH_HEADER` + 可选 AES-256-CBC `OPD2515_FIRMWARE_PASSPHRASE`）。
+   - **ColorOS 小版本自动适配**：云端工作流会自动校验 7 个固件文件的体积边界与 `OPDSNSR1` 魔数，并自动更新 `board/opd2515/configs/{gpu-firmware,wifi-bdf,video-firmware,sensors-registry}.pins`，无论是 `16.0.8.310`、`16.0.10.500/501` 还是后续小版本均可一次编译通过。
+3. **触发 `Private Personal Build (iPadOS 27)` 云端构建**：
+   - 打开私有仓库 `Actions` → **`Private Personal Build (iPadOS 27)`** → **`Run workflow`**：
+     - `data_gib`：256 GB 版推荐 `128`（或 `96` / `64`）；512 GB 版选 `306`。
+     - `boot_profile`：`appstore`（默认，自动编译并注入 `AppleAuthStore` / AirDrop / MusicBridge / CoreFP + 7 项启动参数，`1018 B < 1020 B`）或 `perf`（精简核心参数 `911 B`）。
+     - `firmware_release_tag`：`my-device-fw`；`ipsw_url`：留空即从 Apple 官方 CDN 按需 Range 流式拉取 `24A446` IPSW；`runner`：`macos-26`。
+   - 构建完成后（产物保留 3 天），下载 `opd2515-ipados27-personal-<profile>-<gib>g.zip` 并解压，内含已通过 Gate-1（4K 页签名 + `owner-trust.bundle` CDHash 100% 对齐）与 `atomic_upgrade_p17.py --dry-run` 校验的：
+     - `full-kit/`（首次 `p17` 双系统装机目录，含 `kernel-stable.macho.vroot`）
+     - `esp-update/`（5 秒原子升级目录，含 `kernel-stable.macho.vroot`）
+     - `opd2515-ipados27.img.zst`、`OPDControl.ipa`、`opd2515-ipados-switch.apk`、`opd2515-ipados-switch-ksu.zip`、`SHA256SUMS.txt`
+4. **（仅首次写入 `p16` 需要）在 Windows / Linux 本地一键生成 14.672 GiB `SHNGROOT v2` 根镜像**：
+   - 安装 [`blacktop/ipsw`](https://github.com/blacktop/ipsw/releases)（Windows: `winget install blacktop.ipsw` 或 `scoop install ipsw`；Linux: 从 GitHub Releases 下载 `ipsw` 二进制放入 `PATH`）。
+   - 在 Windows / Linux 终端执行（无需下载整个 IPSW 的无关固件，也无需 macOS `hdiutil`）：
+     ```bash
+     # 可选：先秒级预检远程/本地 IPSW BuildManifest 与本机 ipsw 工具链（不下载大容量镜像）
+     python skills/opd2515-ipados27-flasher/scripts/extract_ipsw_ipados27.py \
+       --mode auto-shngroot --check-only --json
+
+     # 流式拉取 OS + SystemOS、调用 ipsw fw aea 解密（解密后立即删除 .aea 省 ~10.6 GiB 空间）、
+     # 校验全部 24A446 SHA-256 及云端 full-kit 的 .vroot 签名策略，生成 14.672 GiB 根镜像：
+     python skills/opd2515-ipados27-flasher/scripts/extract_ipsw_ipados27.py \
+       --mode auto-shngroot \
+       --delete-aea \
+       --vroot-bundle ./full-kit/kernel-stable.macho.vroot \
+       --out ./shngroot-opd2515-24A446.img
+     ```
+     （如已在本地下载好官方 `iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.0.1_24A446_Restore.ipsw`，加上 `--ipsw ./iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.0.1_24A446_Restore.ipsw` 即可纯本地离线读取。）
+5. **在 Windows / Linux 本地刷入平板**：
+   - 首次部署 `p16` + `p17`：将 `shngroot-opd2515-24A446.img` 写入 `p16 unixnu` 分区头部（预留至少 `20 GiB + data_gib + 1 GiB + 0.5 GiB` 的 `p16` 空间，例如 `data_gib=128` 建议 `p16 >= 150 GiB`），随后按 [SKILL.md](../SKILL.md) **Workflow 2** 运行 `preflight_check.py` → `backup_device.py` → `setup_dualboot_p17.py --backup-dir ./opd2515-backup --payload-dir ./full-kit`（首次全新空白 `SHNGDATA` 启动一次带 `data-reset=1` 的条目完成初始化后移除 `data-reset=1`）。
+   - 已有双系统 `p17` 升级：按 **Workflow 3** 运行 `atomic_upgrade_p17.py --upgrade-dir ./esp-update --rotate-to-next --dry-run` 预检后去掉 `--dry-run` 5 秒完成升级。
 
 ---
 
@@ -158,10 +217,13 @@ unset SDKROOT
 #       1. Temporarily set enabled = true under [os_overrides."ipados-27.0.1-24A446".payload.runtime]
 #          AND temporarily add "AdrenoMetal" to components.include (and ensure tree/patches/mesa/* links
 #          to work/UniXNU/patches/mesa/).
-#       2. Run `./unixnu runtime --init-data`.
-#       3. Set enabled = false AND remove "AdrenoMetal" from components.include before `./unixnu kernel`
+#       2. Invoke `scripts/build-boot-runtime.py --request <request.json>` directly (as shown in
+#          `skills/opd2515-ipados27-flasher/resources/private-personal-build.yml`, which needs zero board.toml edits!), OR run
+#          `./unixnu build runtime kernel --init-data` (note: standalone `./unixnu runtime --init-data`
+#          requires `kernel` in the same command to bind `CONFIG_XNU_OWNER_DATA_VOLUME_UUID`).
+#       3. Set enabled = false AND remove "AdrenoMetal" from components.include before standalone `./unixnu kernel`
 #          (leaving "AdrenoMetal" in components.include causes `./unixnu kernel` to ask for Adreno740).
-./unixnu runtime --init-data
+./unixnu build runtime kernel --init-data
 ```
 
 Once `runtime/` is generated:

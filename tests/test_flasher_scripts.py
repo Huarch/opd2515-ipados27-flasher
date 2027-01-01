@@ -9,6 +9,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -18,6 +19,7 @@ import unittest
 import uuid
 import zipfile
 import zlib
+import urllib.request
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -1540,6 +1542,280 @@ class TestExtractIpswIpados27(unittest.TestCase):
             self.assertEqual(c_bad, extract_ipsw.EXIT_INTEGRITY)
             self.assertFalse((base / "bad.img.part").exists())
 
+    def _make_synthetic_j820ap_ipsw(
+        self,
+        ipsw_path: Path,
+        os_raw: bytes,
+        sysos_raw: bytes,
+        build: str = "24A446",
+        products: list[str] | None = None,
+        device_class: str = "j820ap",
+        use_aea: bool = True,
+    ) -> list[dict]:
+        os_member = "043-68950-668.dmg.aea" if use_aea else "043-68950-668.dmg"
+        sys_member = "043-69086-713.dmg.aea" if use_aea else "043-69086-713.dmg"
+        manifest = {
+            "ProductVersion": "27.0.1",
+            "ProductBuildVersion": build,
+            "SupportedProductTypes": products if products is not None else ["iPad17,1", "iPad17,3"],
+            "BuildIdentities": [
+                {
+                    "ApChipID": "0x8142",
+                    "ApBoardID": "0x0C",
+                    "Info": {"DeviceClass": device_class, "RestoreBehavior": "Erase"},
+                    "Manifest": {
+                        "OS": {"Info": {"Path": os_member}},
+                        "Cryptex1,SystemOS": {"Info": {"Path": sys_member}},
+                        "KernelCache": {"Info": {"Path": "kernelcache.release.ipad17"}},
+                    },
+                }
+            ],
+        }
+        with zipfile.ZipFile(ipsw_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("BuildManifest.plist", plistlib.dumps(manifest))
+            zf.writestr("kernelcache.release.ipad17", b"UNNEEDED_KERNELCACHE_MEMBER" * 64)
+            zf.writestr(os_member, (b"AEA1_WRAP:" + os_raw) if use_aea else os_raw)
+            zf.writestr(sys_member, (b"AEA1_WRAP:" + sysos_raw) if use_aea else sysos_raw)
+
+        def _pin(name: str, comp: str, vuuid: str, raw_b: bytes) -> dict:
+            blks = len(raw_b) // 4096
+            tbl = b"".join(hashlib.sha256(raw_b[i * 4096:(i + 1) * 4096]).digest() for i in range(blks))
+            return {
+                "name": name,
+                "component": comp,
+                "volume_uuid": vuuid,
+                "image_bytes": len(raw_b),
+                "blocks": blks,
+                "image_sha256": hashlib.sha256(raw_b).hexdigest(),
+                "table_sha256": hashlib.sha256(tbl).hexdigest(),
+            }
+
+        return [
+            _pin("OS", "OS", "2F8E6EED-68D5-4261-B8A3-12571BAA2DD4", os_raw),
+            _pin("SystemOS", "Cryptex1,SystemOS", "F914C62A-AD00-47C6-8281-5746291C339A", sysos_raw),
+        ]
+
+    def test_auto_shngroot_dry_run_and_windows_device_path_refusals(self):
+        # 1. Default 24A446 dry-run matches exact 14.672 GiB (15,753,805,824 B) & pinned manifest SHA-256
+        buf = io.StringIO()
+        with mock.patch.object(subprocess, "run") as m_run, redirect_stdout(buf):
+            rc = extract_ipsw.main(["--mode", "auto-shngroot", "--dry-run", "--json"])
+        self.assertEqual(rc, extract_ipsw.EXIT_OK)
+        m_run.assert_not_called()
+        rep = json.loads(buf.getvalue())
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["planned_total_bytes"], 15753805824)
+        self.assertEqual(
+            rep["planned_manifest_sha256"],
+            "ebf57107c50274b8e05ce0c39a15901329e54e76d9ea351a4d637c3bd1639b07",
+        )
+        self.assertEqual(rep["ipsw"], extract_ipsw.DEFAULT_24A446_IPSW_URL)
+
+        # 2. Hard-refuse Unix /dev/* AND Windows \\.\PhysicalDrive* / \\?\* / reserved DOS names
+        for bad_out in (
+            "/dev/disk4",
+            r"\\.\PhysicalDrive0",
+            r"\\.\HarddiskVolume2",
+            r"\\?\Volume{1234}",
+            "//./PhysicalDrive1",
+            "NUL",
+            "CON.img",
+        ):
+            code, bad_rep = extract_ipsw.auto_build_shngroot(out_img=Path(bad_out), dry_run=True)
+            self.assertEqual(code, extract_ipsw.EXIT_SAFETY, f"Did not block unsafe target {bad_out!r}: {bad_rep}")
+
+    def test_auto_shngroot_http_range_stream_ipsw_decrypt_delete_aea_and_vroot_bundle(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            os_raw = bytes(((i * 73 + 19) & 0xFF) for i in range(4 * 4096))
+            sysos_raw = bytes(((i * 41 + 3) & 0xFF) for i in range(3 * 4096))
+            remote_zip_path = base / "remote_24A446.ipsw"
+            pins = self._make_synthetic_j820ap_ipsw(remote_zip_path, os_raw, sysos_raw, use_aea=True)
+            remote_bytes = remote_zip_path.read_bytes()
+
+            # Build VROOT01 headers + VROOTB01 bundle (`kernel-stable.macho.vroot`) for cross-check
+            os_hdr = make_vroot01_header(os_raw) + b"\xaa" * (544 - 160)
+            sys_hdr = make_vroot01_header(sysos_raw) + b"\xbb" * (544 - 160)
+            os_hdr_p = base / "os.header.bin"
+            sys_hdr_p = base / "sys.header.bin"
+            os_hdr_p.write_bytes(os_hdr)
+            sys_hdr_p.write_bytes(sys_hdr)
+
+            cursor = 32 + 16 * 2
+            vroot_bundle_bytes = (
+                struct.pack("<8sQQQ", b"VROOTB01", 1, 2, cursor + len(os_hdr) + len(sys_hdr))
+                + struct.pack("<QQ", cursor, len(os_hdr))
+                + struct.pack("<QQ", cursor + len(os_hdr), len(sys_hdr))
+                + os_hdr
+                + sys_hdr
+            )
+            bundle_p = base / "kernel-stable.macho.vroot"
+            bundle_p.write_bytes(vroot_bundle_bytes)
+
+            range_requests: list[tuple[str, str | None]] = []
+
+            class FakeHttpResp:
+                def __init__(self, status: int, body: bytes, headers: dict[str, str]):
+                    self.status = status
+                    self._buf = io.BytesIO(body)
+                    self.headers = headers
+
+                def read(self, n: int = -1) -> bytes:
+                    return self._buf.read(n)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            def fake_urlopen(req, timeout=120):
+                method = req.get_method()
+                rng = req.get_header("Range")
+                range_requests.append((method, rng))
+                if method == "HEAD":
+                    return FakeHttpResp(200, b"", {"Content-Length": str(len(remote_bytes))})
+                assert rng and rng.startswith("bytes="), f"Non-Range GET attempted: {rng}"
+                s_str, e_str = rng[len("bytes="):].split("-", 1)
+                s_i, e_i = int(s_str), int(e_str)
+                slice_b = remote_bytes[s_i:e_i + 1]
+                return FakeHttpResp(206, slice_b, {"Content-Length": str(len(slice_b))})
+
+            ipsw_calls: list[list[str]] = []
+
+            def fake_ipsw_run(cmd, **kwargs):
+                ipsw_calls.append([str(c) for c in cmd])
+                if "--key" in cmd:
+                    return cp("base64:dGVzdGtleTI0QTQ0Ng==\n")
+                out_idx = cmd.index("--output") + 1
+                tmp_out = Path(cmd[out_idx])
+                aea_in = Path(cmd[-1])
+                wrapped = aea_in.read_bytes()
+                assert wrapped.startswith(b"AEA1_WRAP:")
+                plain_name = aea_in.with_suffix("").name
+                (tmp_out / plain_name).write_bytes(wrapped[len(b"AEA1_WRAP:"):])
+                return cp("decrypted\n")
+
+            fake_url = "https://updates.cdn-apple.com/mock/24A446_Restore.ipsw"
+            cache_dir = base / "cache"
+            out_img = base / "shngroot-test.img"
+
+            # A. --check-only over mocked HTTP Range verifies BuildManifest without running `ipsw fw aea`
+            with (
+                mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen),
+                mock.patch.object(shutil, "which", return_value="/usr/local/bin/ipsw"),
+                mock.patch.object(subprocess, "run", side_effect=fake_ipsw_run),
+            ):
+                c_chk, r_chk = extract_ipsw.auto_build_shngroot(
+                    ipsw_spec=fake_url,
+                    out_img=out_img,
+                    cache_dir=cache_dir,
+                    aea_backend="ipsw",
+                    check_only=True,
+                    os_vroot_header=os_hdr_p,
+                    systemos_vroot_header=sys_hdr_p,
+                    vroot_bundle=bundle_p,
+                    quiet=True,
+                    _pinned_windows=pins,
+                    _expected_manifest_sha256=None,
+                )
+            self.assertEqual(c_chk, extract_ipsw.EXIT_OK, r_chk)
+            self.assertFalse(out_img.exists())
+            self.assertEqual(len(ipsw_calls), 0)
+            self.assertTrue(any(m == "HEAD" for m, _ in range_requests))
+
+            # B. Full HTTP Range stream + mocked cross-platform `ipsw fw aea` + `--delete-aea`
+            with (
+                mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen),
+                mock.patch.object(shutil, "which", return_value="/usr/local/bin/ipsw"),
+                mock.patch.object(subprocess, "run", side_effect=fake_ipsw_run),
+            ):
+                c_ok, r_ok = extract_ipsw.auto_build_shngroot(
+                    ipsw_spec=fake_url,
+                    out_img=out_img,
+                    cache_dir=cache_dir,
+                    jobs=4,
+                    aea_backend="ipsw",
+                    delete_aea=True,
+                    os_vroot_header=os_hdr_p,
+                    systemos_vroot_header=sys_hdr_p,
+                    vroot_bundle=bundle_p,
+                    quiet=True,
+                    _pinned_windows=pins,
+                    _expected_manifest_sha256=None,
+                )
+            self.assertEqual(c_ok, extract_ipsw.EXIT_OK, r_ok)
+            self.assertTrue(out_img.is_file())
+            self.assertTrue(out_img.with_suffix(".json").is_file())
+            # --delete-aea removed both .dmg.aea archives while keeping decrypted .dmg + .dmg.json
+            self.assertEqual(list(cache_dir.glob("*.aea")), [])
+            self.assertTrue((cache_dir / "043-68950-668.dmg").is_file())
+            self.assertTrue((cache_dir / "043-68950-668.dmg.json").is_file())
+            self.assertEqual(len(ipsw_calls), 4)  # 2x --key + 2x --key-val decrypt
+
+            # Verify SHNGROOT v2 binary header & byte-identical equivalence with build_shngroot()
+            vr_dir = base / "vr_ref"
+            (vr_dir / "OS").mkdir(parents=True)
+            (vr_dir / "SystemOS").mkdir(parents=True)
+            (vr_dir / "OS" / "manifest.header.bin").write_bytes(os_hdr[:160])
+            (vr_dir / "SystemOS" / "manifest.header.bin").write_bytes(sys_hdr[:160])
+            ref_img = base / "ref.img"
+            c_ref, r_ref = extract_ipsw.build_shngroot(cache_dir, vr_dir, ref_img)
+            self.assertEqual(c_ref, extract_ipsw.EXIT_OK, r_ref)
+            self.assertEqual(r_ok["manifest_sha256"], r_ref["manifest_sha256"])
+            self.assertEqual(out_img.read_bytes(), ref_img.read_bytes())
+
+            # C. Re-run hits decrypted cache with ZERO additional `ipsw` subprocess calls
+            ipsw_calls.clear()
+            out_img2 = base / "shngroot-cached.img"
+            with (
+                mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen),
+                mock.patch.object(shutil, "which", return_value="/usr/local/bin/ipsw"),
+                mock.patch.object(subprocess, "run", side_effect=fake_ipsw_run),
+            ):
+                c_ok2, _ = extract_ipsw.auto_build_shngroot(
+                    ipsw_spec=str(remote_zip_path),
+                    out_img=out_img2,
+                    cache_dir=cache_dir,
+                    aea_backend="ipsw",
+                    quiet=True,
+                    _pinned_windows=pins,
+                    _expected_manifest_sha256=r_ref["manifest_sha256"],
+                )
+            self.assertEqual(c_ok2, extract_ipsw.EXIT_OK)
+            self.assertEqual(len(ipsw_calls), 0)
+
+            # D. Mismatched VROOTB01 bundle fails fast with EXIT_INTEGRITY (4)
+            bad_bundle = bytearray(vroot_bundle_bytes)
+            bad_bundle[64 + 60] ^= 0xFF
+            bad_bundle_p = base / "bad.vroot"
+            bad_bundle_p.write_bytes(bytes(bad_bundle))
+            c_bad_vr, _ = extract_ipsw.auto_build_shngroot(
+                ipsw_spec=str(remote_zip_path),
+                out_img=base / "never.img",
+                cache_dir=cache_dir,
+                vroot_bundle=bad_bundle_p,
+                dry_run=True,
+                quiet=True,
+                _pinned_windows=pins,
+                _expected_manifest_sha256=None,
+            )
+            self.assertEqual(c_bad_vr, extract_ipsw.EXIT_INTEGRITY)
+
+            # E. Wrong BuildManifest build/device_class fails with EXIT_SAFETY (3)
+            wrong_ipsw = base / "wrong_build.ipsw"
+            self._make_synthetic_j820ap_ipsw(wrong_ipsw, os_raw, sysos_raw, build="24A999", use_aea=False)
+            c_wrong, _ = extract_ipsw.auto_build_shngroot(
+                ipsw_spec=str(wrong_ipsw),
+                out_img=base / "never2.img",
+                cache_dir=base / "cache2",
+                check_only=True,
+                quiet=True,
+                _pinned_windows=pins,
+                _expected_manifest_sha256=None,
+            )
+            self.assertEqual(c_wrong, extract_ipsw.EXIT_SAFETY)
+
 
 class TestExtractEspKit(unittest.TestCase):
     def _make_boot_img(
@@ -2084,6 +2360,188 @@ class TestApplyBuild50Patches(unittest.TestCase):
             self.assertEqual(rc, apply_b50.EXIT_SAFETY, res)
             self.assertFalse(res["ok"])
             self.assertTrue(any("already contains a git repository" in e for e in res["errors"]))
+
+
+class TestPrivatePersonalBuildWorkflow(unittest.TestCase):
+    WORKFLOW_PATH = SKILL_DIR / "resources" / "private-personal-build.yml"
+
+    def _extract_run_blocks(self, text: str) -> list[str]:
+        blocks: list[str] = []
+        lines = text.splitlines()
+        i = 0
+        while i < len(lines):
+            m = re.match(r"^(\s*)run:\s*\|\s*$", lines[i])
+            if not m:
+                i += 1
+                continue
+            indent = len(m.group(1))
+            i += 1
+            raw_block: list[str] = []
+            block_indent: int | None = None
+            while i < len(lines):
+                ln = lines[i]
+                if ln.strip() == "":
+                    raw_block.append("")
+                    i += 1
+                    continue
+                cur_indent = len(ln) - len(ln.lstrip(" "))
+                if cur_indent <= indent:
+                    break
+                if block_indent is None:
+                    block_indent = cur_indent
+                raw_block.append(ln[block_indent:])
+                i += 1
+            blocks.append("\n".join(raw_block) + "\n")
+        return blocks
+
+    def _extract_python_heredocs(self, shell_blocks: list[str]) -> list[str]:
+        py_scripts: list[str] = []
+        for blk in shell_blocks:
+            for m in re.finditer(r"<<'PY'\n(.*?)\nPY(?:\n|$)", blk, flags=re.S):
+                py_scripts.append(m.group(1) + "\n")
+        return py_scripts
+
+    def test_workflow_dispatch_only_compliance_guard_and_shell_python_syntax(self):
+        import ast
+
+        self.assertTrue(self.WORKFLOW_PATH.is_file(), f"Missing {self.WORKFLOW_PATH}")
+        self.assertFalse((REPO_ROOT / ".github").exists(), "Public repo must keep Actions tab clean without .github/")
+        text = self.WORKFLOW_PATH.read_text(encoding="utf-8")
+
+        # 1. Must trigger ONLY on workflow_dispatch (never push / pull_request / schedule)
+        on_section = re.search(r"^on:\n((?:  .*\n)+)", text, flags=re.M)
+        self.assertIsNotNone(on_section)
+        on_body = on_section.group(1)
+        self.assertIn("workflow_dispatch:", on_body)
+        for forbidden_trigger in ("push:", "pull_request:", "pull_request_target:", "schedule:"):
+            self.assertNotIn(forbidden_trigger, on_body)
+
+        # 2. Must define all 5 required inputs & defaults
+        for required_token in (
+            "data_gib:",
+            'default: "128"',
+            '- "306"',
+            "boot_profile:",
+            'default: "appstore"',
+            '- "perf"',
+            "firmware_release_tag:",
+            'default: "my-device-fw"',
+            "ipsw_url:",
+            "runner:",
+            'default: "macos-26"',
+            '- "macos-27"',
+        ):
+            self.assertIn(required_token, text)
+
+        # 3. Step 1 must enforce dual private-repository compliance guard before checkout/build
+        blocks = self._extract_run_blocks(text)
+        self.assertGreaterEqual(len(blocks), 6)
+        first_run = blocks[0]
+        self.assertIn('gh api "repos/${REPO_SLUG}" --jq \'.private\'', first_run)
+        self.assertIn('"${EVENT_PRIVATE}" != "true"', first_run)
+        self.assertIn('"${API_PRIVATE}" != "true"', first_run)
+        self.assertIn("exit 1", first_run)
+        self.assertLess(text.index("Enforce private repository compliance guard"), text.index("actions/checkout@v4"))
+
+        # 4. Every `run: |` shell script must pass `bash -n` and every embedded `<<'PY'` must pass `ast.parse`
+        for idx, blk in enumerate(blocks):
+            sanitized = re.sub(r"\$\{\{[^}]+\}\}", "GHA_EXPR", blk)
+            res = subprocess.run(["bash", "-n"], input=sanitized, text=True, capture_output=True)
+            self.assertEqual(res.returncode, 0, f"bash -n failed on run block #{idx}: {res.stderr}")
+
+        py_heredocs = self._extract_python_heredocs(blocks)
+        self.assertGreaterEqual(len(py_heredocs), 5)
+        for idx, py_src in enumerate(py_heredocs):
+            ast.parse(py_src, filename=f"private-personal-build.yml:py_heredoc_{idx}")
+
+    def test_workflow_firmware_auto_pinner_and_profile_toml_generator_execute_cleanly(self):
+        text = self.WORKFLOW_PATH.read_text(encoding="utf-8")
+        blocks = self._extract_run_blocks(text)
+        py_heredocs = self._extract_python_heredocs(blocks)
+
+        fw_pinner_src = next(s for s in py_heredocs if "REQUIRED_FIRMWARE" in s)
+        toml_gen_src = next(s for s in py_heredocs if "APPSTORE_EXTRA" in s)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            unpack = base / "unpack" / "nested"
+            ws = base / "ws"
+            cfg = ws / "board/opd2515/configs"
+            unpack.mkdir(parents=True)
+            cfg.mkdir(parents=True)
+
+            # Seed baseline pins (with different hashes so auto-pinner exercises appending new ColorOS/unit pins)
+            (cfg / "gpu-firmware.pins").write_text(
+                f"{'1' * 64}  111686  gen80900_gmu.bin\n", encoding="utf-8"
+            )
+            (cfg / "wifi-bdf.pins").write_text("# wifi pins\n", encoding="utf-8")
+            (cfg / "video-firmware.pins").write_text(
+                f"{'2' * 64}  2478792  video-firmware/vpu40_1v.mbn\n", encoding="utf-8"
+            )
+            (cfg / "sensors-registry.pins").write_text(
+                f"{'3' * 64}  620104  sensors_registry.bin\n", encoding="utf-8"
+            )
+
+            # Populate all 7 valid own-device files inside nested directory
+            files_data = {
+                "gen80900_gmu.bin": b"G" * (64 * 1024),
+                "gen80900_sqe.fw": b"S" * (64 * 1024),
+                "gen80900_zap.mbn": b"Z" * (12 * 1024),
+                "bdwlan.elf": b"\x7fELF" + b"B" * (64 * 1024),
+                "regdb.bin": b"R" * (16 * 1024),
+                "vpu40_1v.mbn": b"V" * (1024 * 1024),
+                "sensors_registry.bin": b"OPDSNSR1" + b"C" * (64 * 1024),
+            }
+            for fname, blob in files_data.items():
+                (unpack / fname).write_bytes(blob)
+
+            res_fw = subprocess.run(
+                [sys.executable, "-c", fw_pinner_src, str(unpack.parent), str(ws)],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_fw.returncode, 0, res_fw.stderr or res_fw.stdout)
+            self.assertTrue((ws / "inputs/video-firmware/vpu40_1v.mbn").is_file())
+            self.assertTrue((ws / "vendor-fw-out/vpu40_1v.mbn").is_file())
+            self.assertTrue((ws / "inputs/sensors-registry/sensors_registry.bin").is_file())
+            self.assertTrue((ws / "vendor-fw-out/sensors_registry.bin").is_file())
+            vpu_pins_txt = (cfg / "video-firmware.pins").read_text(encoding="utf-8")
+            self.assertIn(
+                f"{sha256_b(files_data['vpu40_1v.mbn'])}  {len(files_data['vpu40_1v.mbn'])}  video-firmware/vpu40_1v.mbn",
+                vpu_pins_txt,
+            )
+
+            # Corrupt OPDSNSR1 magic -> must fail fast non-zero
+            (unpack / "sensors_registry.bin").write_bytes(b"BADMAGIC" + b"C" * (64 * 1024))
+            res_bad = subprocess.run(
+                [sys.executable, "-c", fw_pinner_src, str(unpack.parent), str(ws)],
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(res_bad.returncode, 0)
+
+            # Test both boot_profile='appstore' and boot_profile='perf' TOML generation (< 1020 B)
+            for profile, expect_extra in (("appstore", True), ("perf", False)):
+                out_toml = base / f"unixnu-{profile}.toml"
+                res_toml = subprocess.run(
+                    [sys.executable, "-c", toml_gen_src, str(REPO_ROOT), profile, str(out_toml)],
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(res_toml.returncode, 0, res_toml.stderr or res_toml.stdout)
+                generated = out_toml.read_text(encoding="utf-8")
+                ok1, errs1 = setup_p17.validate_unixnu_toml(generated)
+                ok2, errs2 = upgrade_p17.validate_unixnu_toml(generated)
+                self.assertTrue(ok1, errs1)
+                self.assertTrue(ok2, errs2)
+                for m in re.finditer(r'^\s*args\s*=\s*"([^"]*)"', generated, flags=re.M):
+                    arg_str = m.group(1)
+                    self.assertLess(len(arg_str.encode("utf-8")), 1020)
+                    if expect_extra:
+                        self.assertIn("ios-store-compat=1", arg_str)
+                        self.assertIn("dpu-vrr=1", arg_str)
+                    else:
+                        self.assertNotIn("ios-store-compat=1", arg_str)
 
 
 class TestSkillPackageHygiene(unittest.TestCase):

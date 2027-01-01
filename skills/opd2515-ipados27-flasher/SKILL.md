@@ -2,14 +2,14 @@
 name: opd2515-ipados27-flasher
 description: >-
   Guides reproducing the Build #72 (and archived Build #70 / #69 / #51.7 / #51.3 / #50) pure-source patchset locally
-  (apply_build50_patches.py), local zero-binary asset extraction (own-device Android firmware,
-  user-supplied iPadOS 27 IPSW / SHNGROOT v2, DBRDISK1 Data seeds, Boot v0 ESP kits), safe lossless
-  Android and iPadOS 27 untethered dual-boot installation, 5-second atomic p17 kernel
-  upgrades, 1-minute factory rollback, and boot troubleshooting on OPPO Pad Mini
-  (OPD2515 / OP6548L1). Use when the user asks to apply Build #72 / #70 / #69 / #51.7 / #51.3 / #50 patches or build
-  from source, extract firmware or IPSW assets, preflight, back up, create p17
-  unixnu_esp, flash or upgrade iPadOS 27 kernels, roll back dual-boot, or diagnose
-  GBL/SuperFb/UniXNU boot issues on OPD2515.
+  on Apple Silicon macOS (apply_build50_patches.py) OR Mac-less on Windows/Linux via private GitHub Actions
+  (resources/private-personal-build.yml), cross-platform 1-command 24A446 SHNGROOT v2 building
+  (extract_ipsw_ipados27.py --mode auto-shngroot), local zero-binary asset extraction (own-device Android firmware,
+  DBRDISK1 Data seeds, Boot v0 ESP kits), safe lossless Android and iPadOS 27 untethered dual-boot installation,
+  5-second atomic p17 kernel upgrades, 1-minute factory rollback, and boot troubleshooting on OPPO Pad Mini
+  (OPD2515 / OP6548L1). Use when the user asks to build from source (with or without a Mac), apply Build #72 / #70 /
+  #69 / #51.7 / #51.3 / #50 patches, extract firmware or IPSW assets, preflight, back up, create p17 unixnu_esp,
+  flash or upgrade iPadOS 27 kernels, roll back dual-boot, or diagnose GBL/SuperFb/UniXNU boot issues on OPD2515.
 ---
 
 # OPPO Pad Mini (OPD2515) iPadOS 27 Dual-Boot Flasher
@@ -48,6 +48,20 @@ Reproduce **Build #72 (`b72`)** locally on an Apple Silicon Mac from the 10 pure
    ```
    Then follow [references/BUILD_FROM_SOURCE.md](./references/BUILD_FROM_SOURCE.md) to extract own-device firmware, build `Turnip` / `NativeAdrenoMetal.bundle` / `kernel.macho` / `opd2515-ipados27.img`, and unpack `local-ipados27-kit` or `esp-update` in Workflow 1 below.
 
+### 没有 Mac 的 Windows / Linux 云端构建装机方案（私有 GitHub Actions + 本地生成 14.67 GiB 根镜像）
+
+When the user only has a **Windows** or **Linux** PC (no Apple Silicon Mac), follow Section 2A of [references/BUILD_FROM_SOURCE.md](./references/BUILD_FROM_SOURCE.md):
+1. Import `https://github.com/aigogogo123/opd2515-ipados27-flasher.git` via `https://github.com/new/import` as a **`Private`** repository, and copy [resources/private-personal-build.yml](./resources/private-personal-build.yml) to `.github/workflows/private-personal-build.yml` in that private repo (either via GitHub Web UI **`Add file -> Create new file`** or `mkdir -p .github/workflows && cp skills/opd2515-ipados27-flasher/resources/private-personal-build.yml .github/workflows/ && git add .github/workflows && git commit -m "ci: enable private build" && git push`; the workflow hard-refuses running on any public repo).
+2. Run `python3 ./scripts/extract_vendor_fw.py --mode build --out ./vendor-fw-build` against the user's own rooted OPD2515 over USB ADB, zip/tar `./vendor-fw-build` as `opd2515-my-fw.zip`, and attach it to private Release tag `my-device-fw` in that private repo.
+3. Dispatch **`Private Personal Build (iPadOS 27)`** (`macos-26`, `data_gib=128` for 256 GB or `306` for 512 GB, `boot_profile=appstore` or `perf`) and download the resulting artifact ZIP (`full-kit/`, `esp-update/`, `OPDControl.ipa`, `opd2515-ipados-switch.apk`, `opd2515-ipados-switch-ksu.zip`).
+4. On Windows/Linux (first-time `p16` install only), install [`blacktop/ipsw`](https://github.com/blacktop/ipsw/releases) and build the `14.672 GiB` `SHNGROOT v2` image in one command:
+   ```bash
+   python3 ./scripts/extract_ipsw_ipados27.py --mode auto-shngroot --delete-aea \
+     --vroot-bundle ./full-kit/kernel-stable.macho.vroot \
+     --out ./shngroot-opd2515-24A446.img
+   ```
+5. Flash on Windows/Linux using **Workflow 2** (`setup_dualboot_p17.py --payload-dir ./full-kit`) or **Workflow 3** (`atomic_upgrade_p17.py --upgrade-dir ./esp-update --rotate-to-next`).
+
 ---
 
 ## Workflow 1: Local Asset Extraction & Kit Staging (0→1)
@@ -59,8 +73,13 @@ Zero Apple, OPPO, or Qualcomm binaries are stored in this skill. Use these four 
    python3 ./scripts/extract_vendor_fw.py --mode build --out ./vendor-fw-build --dry-run
    python3 ./scripts/extract_vendor_fw.py --mode build --out ./vendor-fw-build
    ```
-2. **Inspect user-supplied iPadOS 27 (`24A446`) IPSW & assemble `SHNGROOT v2`** ([extract_ipsw_ipados27.py](./scripts/extract_ipsw_ipados27.py)):
+2. **Build or inspect `24A446` `SHNGROOT v2` (`14.672 GiB`) across Windows / Linux / macOS** ([extract_ipsw_ipados27.py](./scripts/extract_ipsw_ipados27.py)):
    ```bash
+   # 1-command cross-platform HTTP-Range + ipsw/aea builder (Windows / Linux / macOS):
+   python3 ./scripts/extract_ipsw_ipados27.py --mode auto-shngroot --check-only --json
+   python3 ./scripts/extract_ipsw_ipados27.py --mode auto-shngroot --delete-aea \
+     --out ./shngroot-opd2515-24A446.img
+   # Inspect local .ipsw or assemble from pre-decrypted DMGs + VROOT01 headers:
    python3 ./scripts/extract_ipsw_ipados27.py --mode inspect-ipsw --ipsw ./iPadOS_27.0.1_24A446.ipsw --json
    python3 ./scripts/extract_ipsw_ipados27.py --mode build-shngroot \
      --decrypted-dir ./ipsw-decrypted --vroot-dir ./verified-root-24A446 \
@@ -164,3 +183,4 @@ Load only the reference file needed for the current question:
 - **LUN0/LUN4 layout, 256G vs 512G math, 4K alignment, `DRID v2` binary spec**: [references/dualboot-architecture.md](./references/dualboot-architecture.md)
 - **Old ABL vs GBL (`product=canoe`), Vol-Up menu, stock `BDS.efi` `0x3e`, Next-slot recovery, macOS USB traps**: [references/troubleshooting.md](./references/troubleshooting.md)
 - **Clean iPadOS 27 `unixnu.toml` template**: [resources/unixnu.toml.template](./resources/unixnu.toml.template)
+- **Private-repo GitHub Actions cloud build workflow template (`macos-26`)**: [resources/private-personal-build.yml](./resources/private-personal-build.yml)

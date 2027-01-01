@@ -1,0 +1,831 @@
+name: Private Personal Build (iPadOS 27)
+
+# Personal cloud-macOS builder template for OPPO Pad Mini (OPD2515 / OP6548L1)
+# users without a physical Apple Silicon Mac.
+#
+# How to enable in YOUR OWN PRIVATE repository (do NOT enable in a public repo):
+#   - GitHub Web UI (zero-git): click "Add file -> Create new file", set the path to
+#     `.github/workflows/private-personal-build.yml`, paste this file, and click
+#     "Commit changes".
+#   - Git CLI: `mkdir -p .github/workflows && cp skills/opd2515-ipados27-flasher/resources/private-personal-build.yml .github/workflows/ && git add .github/workflows && git commit -m "ci: enable private build" && git push`
+#
+# Compliance & safety design:
+# - Manual `workflow_dispatch` ONLY (never runs automatically on push or pull_request).
+# - Hard-refuses to run on ANY public repository (verifies BOTH the event payload
+#   and live GitHub API `.private == true`).
+# - Zero Apple, OPPO, or Qualcomm binaries are stored in Git:
+#   * Pulls & applies the repo's default pure-text patchset (`patches/build72/` today)
+#     on top of pinned upstream open-source repositories.
+#   * Reads YOUR OWN OPD2515 device firmware archive (extracted read-only from your
+#     own rooted tablet via `extract_vendor_fw.py --mode build`) from a private
+#     release tag or secret in your own private repository.
+#   * Streams only the required official Apple iPadOS 27.0.1 (`24A446`) IPSW members
+#     directly from Apple's official CDN (or your custom `ipsw_url`) during the build
+#     and deletes all IPSW `.aea`/`.dmg` files before packaging.
+# - Outputs your personal `full-kit/` (`setup_dualboot_p17.py`), `esp-update/`
+#   (`atomic_upgrade_p17.py`), `opd2515-ipados27.img.zst`, `OPDControl.ipa`, and
+#   Android 0-button switcher `.apk`/`.zip` (`retention-days: 3`).
+# - Build the 14.672 GiB `SHNGROOT v2` (`p16`) image locally on your Windows/Linux PC
+#   via `extract_ipsw_ipados27.py --mode auto-shngroot --delete-aea`.
+# - NEVER publicly redistribute the resulting personal build artifacts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      data_gib:
+        description: "APFS Data seed size in GiB (256GB tablet: 128/96/64; 512GB tablet: 306)"
+        required: true
+        default: "128"
+        type: choice
+        options:
+          - "128"
+          - "96"
+          - "64"
+          - "306"
+          - "48"
+      boot_profile:
+        description: "Boot args & runtime profile (appstore = full App Store/AirDrop/GLES/Music/VRR; perf = lean core)"
+        required: true
+        default: "appstore"
+        type: choice
+        options:
+          - "appstore"
+          - "perf"
+      firmware_release_tag:
+        description: "Private release tag in THIS private repo holding your opd2515-my-fw.tar.gz/.zip (empty = OPD2515_FIRMWARE_URL secret)"
+        required: false
+        default: "my-device-fw"
+        type: string
+      ipsw_url:
+        description: "Optional custom HTTPS URL for iPad17,1..4_27.0.1_24A446_Restore.ipsw (empty = official Apple CDN)"
+        required: false
+        default: ""
+        type: string
+      runner:
+        description: "GitHub Apple Silicon macOS runner image (macos-26 recommended)"
+        required: true
+        default: "macos-26"
+        type: choice
+        options:
+          - "macos-26"
+          - "macos-27"
+          - "macos-latest"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: private-personal-build-ipados27-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  build-ipados27-kit:
+    name: Personal iPadOS 27 Kit (${{ inputs.boot_profile }}, ${{ inputs.data_gib }} GiB)
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 240
+    steps:
+      - name: Enforce private repository compliance guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_PRIVATE: ${{ github.event.repository.private }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          API_PRIVATE="$(gh api "repos/${REPO_SLUG}" --jq '.private')"
+          if [[ "${EVENT_PRIVATE}" != "true" || "${API_PRIVATE}" != "true" ]]; then
+            echo "ERROR: Refusing to build or upload personal iPadOS 27 kernel artifacts on a PUBLIC repository!" >&2
+            echo "This workflow may ONLY be executed inside your own PRIVATE mirror/import repository." >&2
+            echo "See README.md and skills/opd2515-ipados27-flasher/references/BUILD_FROM_SOURCE.md for setup steps." >&2
+            exit 1
+          fi
+          echo "Compliance guard passed: repository ${REPO_SLUG} is private."
+
+      - name: Checkout flasher repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Clone pinned upstreams and apply default pure-source patchset
+        run: |
+          set -euo pipefail
+          FLASHER_ROOT="$(pwd)"
+          WS="${RUNNER_TEMP}/opd2515-ws"
+          rm -rf "${WS}"
+          echo "FLASHER_ROOT=${FLASHER_ROOT}" >> "${GITHUB_ENV}"
+          echo "WS=${WS}" >> "${GITHUB_ENV}"
+          python3 "${FLASHER_ROOT}/skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py" \
+            --workspace "${WS}" \
+            --clone \
+            --apply \
+            --json
+
+      - name: Build Android 0-button companion switcher, select Xcode >= 26, and free 40+ GiB disk
+        run: |
+          set -euo pipefail
+          echo "=== Disk before Android companion build & cleanup ==="
+          df -h /
+
+          mkdir -p "${WS}/out"
+          bash "${WS}/tools/android/opd-switch-ksu/build_ksu_module.sh" \
+            "${WS}/out/opd2515-ipados-switch-ksu.zip"
+
+          SDK_FOUND=""
+          for cand in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "${HOME}/Library/Android/sdk" "/usr/local/lib/android/sdk" "/usr/local/share/android-sdk"; do
+            if [[ -n "${cand}" && -d "${cand}/build-tools" && -d "${cand}/platforms" ]]; then
+              SDK_FOUND="${cand}"
+              break
+            fi
+          done
+          if [[ -n "${SDK_FOUND}" ]] && command -v javac >/dev/null 2>&1; then
+            ANDROID_HOME="${SDK_FOUND}" bash "${WS}/tools/android/build_companion_apk.sh" \
+              "${WS}/out/opd2515-ipados-switch.apk"
+          else
+            echo "WARN: Android SDK or JDK not preinstalled on runner; skipping APK (KernelSU module ZIP built)."
+          fi
+
+          BEST_XCODE="$(ls -1d /Applications/Xcode*.app 2>/dev/null | grep -v -i 'beta' | sort -V | tail -n 1 || true)"
+          if [[ -z "${BEST_XCODE}" ]]; then
+            BEST_XCODE="$(ls -1d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [[ -n "${BEST_XCODE}" && -d "${BEST_XCODE}/Contents/Developer" ]]; then
+            echo "Selecting newest Xcode: ${BEST_XCODE}"
+            sudo xcode-select -s "${BEST_XCODE}/Contents/Developer"
+          fi
+
+          ACTIVE_DEV="$(xcode-select -p)"
+          ACTIVE_XCODE="${ACTIVE_DEV%/Contents/Developer}"
+          echo "Active Xcode: ${ACTIVE_XCODE}"
+          xcodebuild -version
+
+          for x in /Applications/Xcode*.app; do
+            if [[ -d "${x}" && "${x}" != "${ACTIVE_XCODE}" ]]; then
+              echo "Removing unused ${x}..."
+              sudo rm -rf "${x}" || true
+            fi
+          done
+          sudo rm -rf \
+            "${HOME}/Library/Android" \
+            /usr/local/share/android-sdk \
+            /usr/local/lib/android \
+            /Library/Developer/CoreSimulator/Volumes/* || true
+          xcrun simctl delete unavailable || true
+
+          echo "=== Disk after cleanup ==="
+          df -h /
+
+      - name: Fetch, validate, stage, and auto-pin user-extracted OPD2515 firmware
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FW_TAG: ${{ inputs.firmware_release_tag }}
+          FW_URL: ${{ secrets.OPD2515_FIRMWARE_URL }}
+          FW_AUTH_HEADER: ${{ secrets.OPD2515_FIRMWARE_AUTH_HEADER }}
+          FW_PASSPHRASE: ${{ secrets.OPD2515_FIRMWARE_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          DL_DIR="${RUNNER_TEMP}/opd-fw-dl"
+          UNPACK_DIR="${RUNNER_TEMP}/opd-fw-unpack"
+          rm -rf "${DL_DIR}" "${UNPACK_DIR}"
+          mkdir -p "${DL_DIR}" "${UNPACK_DIR}"
+
+          ARCHIVE="${DL_DIR}/firmware.bundle"
+          if [[ -n "${FW_TAG}" ]]; then
+            echo "Downloading personal firmware archive from private release tag '${FW_TAG}'..."
+            gh release download "${FW_TAG}" --dir "${DL_DIR}" --clobber
+            FOUND="$(find "${DL_DIR}" -maxdepth 1 -type f | head -n 1 || true)"
+            if [[ -z "${FOUND}" ]]; then
+              echo "ERROR: No firmware archive attached to private release '${FW_TAG}'." >&2
+              exit 1
+            fi
+            ARCHIVE="${FOUND}"
+          elif [[ -n "${FW_URL}" ]]; then
+            echo "Downloading personal firmware archive from OPD2515_FIRMWARE_URL secret..."
+            CURL_ARGS=(-fsSL -o "${ARCHIVE}")
+            if [[ -n "${FW_AUTH_HEADER}" ]]; then
+              CURL_ARGS+=(-H "${FW_AUTH_HEADER}")
+            fi
+            curl "${CURL_ARGS[@]}" "${FW_URL}"
+          else
+            echo "ERROR: Provide either firmware_release_tag (attached in this private repo) or OPD2515_FIRMWARE_URL secret." >&2
+            exit 1
+          fi
+
+          if [[ -n "${FW_PASSPHRASE}" ]]; then
+            echo "Decrypting AES-256-CBC firmware archive using OPD2515_FIRMWARE_PASSPHRASE..."
+            printf '%s' "${FW_PASSPHRASE}" | openssl enc -d -aes-256-cbc -pbkdf2 -pass stdin -in "${ARCHIVE}" -out "${DL_DIR}/decrypted.bundle"
+            ARCHIVE="${DL_DIR}/decrypted.bundle"
+          fi
+
+          if [[ "${ARCHIVE}" == *.zip ]] || file "${ARCHIVE}" | grep -qi 'Zip archive'; then
+            unzip -q -o "${ARCHIVE}" -d "${UNPACK_DIR}"
+          else
+            tar -xf "${ARCHIVE}" -C "${UNPACK_DIR}"
+          fi
+
+          python3 - "${UNPACK_DIR}" "${WS}" <<'PY'
+          import hashlib
+          import pathlib
+          import shutil
+          import sys
+
+          unpack_dir = pathlib.Path(sys.argv[1]).resolve()
+          ws = pathlib.Path(sys.argv[2]).resolve()
+
+          # (basename, min_bytes, max_bytes, stage_relpaths, pins_relpath, pin_entry_name, magic_prefix)
+          REQUIRED_FIRMWARE = [
+              ("gen80900_gmu.bin", 32 * 1024, 1024 * 1024,
+               ["inputs/gpu-firmware/gen80900_gmu.bin"],
+               "board/opd2515/configs/gpu-firmware.pins", "gen80900_gmu.bin", None),
+              ("gen80900_sqe.fw", 32 * 1024, 1024 * 1024,
+               ["inputs/gpu-firmware/gen80900_sqe.fw"],
+               "board/opd2515/configs/gpu-firmware.pins", "gen80900_sqe.fw", None),
+              ("gen80900_zap.mbn", 4 * 1024, 256 * 1024,
+               ["inputs/gpu-firmware/gen80900_zap.mbn"],
+               "board/opd2515/configs/gpu-firmware.pins", "gen80900_zap.mbn", None),
+              ("bdwlan.elf", 32 * 1024, 1024 * 1024,
+               ["inputs/wifi-bdf/bdwlan.elf"],
+               "board/opd2515/configs/wifi-bdf.pins", "bdwlan.elf", b"\x7fELF"),
+              ("regdb.bin", 4 * 1024, 256 * 1024,
+               ["inputs/wifi-bdf/regdb.bin"],
+               "board/opd2515/configs/wifi-bdf.pins", "regdb.bin", None),
+              ("vpu40_1v.mbn", 512 * 1024, 16 * 1024 * 1024,
+               ["inputs/video-firmware/vpu40_1v.mbn", "vendor-fw-out/vpu40_1v.mbn"],
+               "board/opd2515/configs/video-firmware.pins", "video-firmware/vpu40_1v.mbn", None),
+              ("sensors_registry.bin", 32 * 1024, 8 * 1024 * 1024,
+               ["inputs/sensors-registry/sensors_registry.bin", "vendor-fw-out/sensors_registry.bin"],
+               "board/opd2515/configs/sensors-registry.pins", "sensors_registry.bin", b"OPDSNSR1"),
+          ]
+
+          def ensure_pin(pins_path: pathlib.Path, entry_name: str, sha_hex: str, size_bytes: int) -> bool:
+              existing = set()
+              text = pins_path.read_text(encoding="utf-8") if pins_path.is_file() else ""
+              for raw in text.splitlines():
+                  clean = raw.split("#", 1)[0].strip()
+                  if not clean:
+                      continue
+                  parts = clean.split()
+                  if len(parts) == 3:
+                      existing.add((parts[0].lower(), int(parts[1]), parts[2]))
+              key = (sha_hex.lower(), size_bytes, entry_name)
+              if key in existing:
+                  return False
+              suffix = "" if (not text or text.endswith("\n")) else "\n"
+              note = f"{suffix}# Auto-pinned from user's own extracted OPD2515 device firmware\n{sha_hex}  {size_bytes}  {entry_name}\n"
+              pins_path.write_text(text + note, encoding="utf-8")
+              return True
+
+          all_files = [p for p in sorted(unpack_dir.rglob("*")) if p.is_file() and not p.is_symlink()]
+          for basename, min_b, max_b, stage_rels, pins_rel, pin_name, magic in REQUIRED_FIRMWARE:
+              matches = [p for p in all_files if p.name == basename]
+              if not matches:
+                  sys.exit(
+                      f"ERROR: Missing required own-device firmware '{basename}' in uploaded archive. "
+                      "Re-run `extract_vendor_fw.py --mode build --out ./vendor-fw-build` on your rooted OPD2515."
+                  )
+              src = matches[0]
+              blob = src.read_bytes()
+              sz = len(blob)
+              if not (min_b <= sz <= max_b):
+                  sys.exit(f"ERROR: Firmware '{basename}' size {sz} B is outside expected bounds [{min_b}..{max_b} B].")
+              if magic is not None and not blob.startswith(magic):
+                  sys.exit(f"ERROR: Firmware '{basename}' missing expected header magic {magic!r}.")
+              sha = hashlib.sha256(blob).hexdigest()
+              for rel in stage_rels:
+                  dst = ws / rel
+                  dst.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(src, dst)
+              added = ensure_pin(ws / pins_rel, pin_name, sha, sz)
+              tag = "auto-pinned new ColorOS/unit variant" if added else "matched existing pin"
+              print(f"  [OK] {basename:22s} {sz:9,d} B  sha256={sha[:16]}... ({tag})")
+          PY
+          rm -rf "${DL_DIR}" "${UNPACK_DIR}"
+
+      - name: Install build dependencies (Homebrew + Rust 1.98.0) and verify toolchain
+        run: |
+          set -euo pipefail
+          # Keep Homebrew LLVM keg-only (off global PATH) so userspace xcrun builds use Apple Xcode clang,
+          # while unixnu.local.toml points kernel/driver builds explicitly to $(brew --prefix llvm)/bin.
+          brew install \
+            python@3.12 llvm lld openssl@3 zstd mtools dtc cmake unifdef \
+            blacktop/tap/ipsw bison glslang shaderc spirv-tools meson ninja
+
+          PY312_BIN="$(brew --prefix python@3.12)/libexec/bin"
+          if [[ ! -x "${PY312_BIN}/python3" ]]; then
+            PY312_BIN="$(brew --prefix python@3.12)/bin"
+          fi
+          BISON_BIN="$(brew --prefix bison)/bin"
+          UNIFDEF_BIN="$(brew --prefix unifdef)/bin"
+          LLVM_BIN="$(brew --prefix llvm)/bin"
+          LLD_BIN="$(brew --prefix lld)/bin"
+
+          echo "${PY312_BIN}" >> "${GITHUB_PATH}"
+          echo "${BISON_BIN}" >> "${GITHUB_PATH}"
+          echo "${UNIFDEF_BIN}" >> "${GITHUB_PATH}"
+          echo "${LLD_BIN}" >> "${GITHUB_PATH}"
+          echo "LLVM_BIN=${LLVM_BIN}" >> "${GITHUB_ENV}"
+          export PATH="${PY312_BIN}:${BISON_BIN}:${UNIFDEF_BIN}:${LLD_BIN}:${HOME}/.cargo/bin:${PATH}"
+
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.98.0 --profile minimal
+          fi
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+          export PATH="${HOME}/.cargo/bin:${PATH}"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+
+          echo "=== Fail-fast toolchain verification ==="
+          sw_vers
+          uname -m
+          xcodebuild -version
+          python3 --version
+          python3 -c "import tomllib; print('tomllib OK')"
+          missing=0
+          for tool in git make clang cmake meson ninja unifdef ld.lld mformat mcopy dtc zstd ipsw bison glslangValidator glslc spirv-val cargo codesign plutil hdiutil; do
+            p="$(command -v "${tool}" || true)"
+            printf '  %-18s %s\n' "${tool}" "${p:-MISSING}"
+            [[ -n "${p}" ]] || missing=1
+          done
+          for ltool in clang llvm-as llvm-objcopy llvm-nm; do
+            lp="${LLVM_BIN}/${ltool}"
+            printf '  %-18s %s\n' "llvm/${ltool}" "$([[ -x "${lp}" ]] && echo "${lp}" || echo MISSING)"
+            [[ -x "${lp}" ]] || missing=1
+          done
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          if [[ ! -f "${OPENSSL_PREFIX}/include/openssl/evp.h" ]]; then
+            echo "ERROR: OpenSSL 3 headers missing at ${OPENSSL_PREFIX}/include/openssl/evp.h" >&2
+            missing=1
+          fi
+          cargo +1.98.0 --version
+          rustup component list --toolchain 1.98.0 --installed | grep -q '^rust-src' || {
+            echo "ERROR: rust-src missing for Rust 1.98.0" >&2
+            missing=1
+          }
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          IOS_SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "  iphoneos SDK      ${IOS_SDK} (version ${IOS_SDK_VER})"
+          TMP_C="${RUNNER_TEMP}/ios27_probe.c"
+          TMP_O="${RUNNER_TEMP}/ios27_probe.o"
+          printf 'int opd_probe(void) { return 27; }\n' > "${TMP_C}"
+          xcrun --sdk iphoneos clang -target arm64e-apple-ios27.0 -isysroot "${IOS_SDK}" -c "${TMP_C}" -o "${TMP_O}"
+          rm -f "${TMP_C}" "${TMP_O}"
+          exit "${missing}"
+
+      - name: Configure UniXNU, fetch upstream sources, and stream/decrypt official 24A446 IPSW
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CUSTOM_IPSW_URL: ${{ inputs.ipsw_url }}
+        run: |
+          set -euo pipefail
+          unset SDKROOT
+          cat > "${WS}/work/UniXNU/unixnu.local.toml" <<EOF
+          [build]
+          device = "../../board/opd2515"
+          clang_bin = "${LLVM_BIN}"
+          unique_chip_id = "0000060525150001"
+          EOF
+
+          if [[ -n "${CUSTOM_IPSW_URL}" ]]; then
+            export UNIXNU_IPSW="${CUSTOM_IPSW_URL}"
+            echo "UNIXNU_IPSW=${CUSTOM_IPSW_URL}" >> "${GITHUB_ENV}"
+          fi
+
+          cd "${WS}/work/UniXNU"
+          ./unixnu defconfig opd2515_ipados27_defconfig
+          ./unixnu fetch
+          ./unixnu tree
+
+          # Stream & decrypt only the required 24A446 IPSW components via UniXNU's Range-backed Ipsw helper,
+          # deleting each multi-GiB .dmg.aea archive immediately after decryption while keeping *.json cache
+          # metadata intact so subsequent UniXNU steps hit cache with zero re-downloads.
+          python3 - "${WS}/work/UniXNU" <<'PY'
+          import pathlib
+          import sys
+
+          unixnu_root = pathlib.Path(sys.argv[1]).resolve()
+          sys.path.insert(0, str(unixnu_root / "scripts"))
+          from unixnu import cli, config, ipsw
+
+          args = cli.parser().parse_args(["status"])
+          ctx = config.Context(args)
+          src = ipsw.Ipsw(ctx)
+
+          kc = ipsw.kernelcache(ctx, src)
+          dt = src.extract("DeviceTree")
+          tcs = [src.extract(c) for c in ("StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache")]
+          app_dmg = src.disk_image("Cryptex1,AppOS")
+          print(f"[ipsw] KernelCache={kc.name} DeviceTree={dt.name} AppOS={app_dmg.name} ({app_dmg.stat().st_size:,} B)")
+
+          for comp in ("OS", "Cryptex1,SystemOS"):
+              dmg = src.disk_image(comp)
+              aea = dmg.with_name(dmg.name + ".aea")
+              if aea.is_file():
+                  freed = aea.stat().st_size
+                  aea.unlink()
+                  print(f"[ipsw] Decrypted {comp} -> {dmg.name} ({dmg.stat().st_size:,} B); deleted {aea.name} (+{freed / (1<<30):.2f} GiB)")
+              else:
+                  print(f"[ipsw] Ready {comp} -> {dmg.name} ({dmg.stat().st_size:,} B)")
+          PY
+          df -h /
+
+      - name: Build iPadOS 27 runtime, Turnip/AdrenoMetal, BlueTool, opd-debugd, AppleAuthStore & VerifiedRoot policies
+        env:
+          DATA_GIB: ${{ inputs.data_gib }}
+          BOOT_PROFILE: ${{ inputs.boot_profile }}
+        run: |
+          set -euo pipefail
+          unset SDKROOT
+          UNIXNU="${WS}/work/UniXNU"
+          OUT_WORK="${UNIXNU}/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27"
+          TREE="${OUT_WORK}/tree"
+          RT="${OUT_WORK}/runtime"
+          IPSW_DIR="${UNIXNU}/out/ipsw/24A446"
+          mkdir -p "${RT}"
+
+          # 1. Build Data seed (data-${DATA_GIB}g.dbr), 66-patch Mesa Turnip, Rust AdrenoMetal bridge,
+          #    4K-signed NativeAdrenoMetal.bundle, wallpapers, AppSync, Cryptex1,AppOS, and owner-trust.bundle.
+          python3 - "${UNIXNU}" "${WS}" "${RT}" "${DATA_GIB}" <<'PY'
+          import json
+          import pathlib
+          import subprocess
+          import sys
+
+          unixnu = pathlib.Path(sys.argv[1]).resolve()
+          ws = pathlib.Path(sys.argv[2]).resolve()
+          rt = pathlib.Path(sys.argv[3]).resolve()
+          data_gib = int(sys.argv[4])
+
+          sys.path.insert(0, str(unixnu / "scripts"))
+          from unixnu import cli, config, ipsw
+
+          ctx = config.Context(cli.parser().parse_args(["status"]))
+          src = ipsw.Ipsw(ctx)
+          os_dmg = src.disk_image("OS")
+          sys_dmg = src.disk_image("Cryptex1,SystemOS")
+          app_dmg = src.disk_image("Cryptex1,AppOS")
+          trust_mods = [str(src.extract(n)) for n in ("StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache")]
+
+          seed_path = rt / f"data-{data_gib}g.dbr"
+          req = {
+              "enabled": True,
+              "tool": "scripts/build-boot-runtime.py",
+              "target": "ios27",
+              "build": "24A446",
+              "data_gib": data_gib,
+              "skip_setup": True,
+              "trust_components": ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"],
+              "wallpapers": ["ipados27", "ipados27-floating"],
+              "appsync": True,
+              "tree": str(ctx.tree),
+              "device": str(ws / "board/opd2515"),
+              "output": str(rt),
+              "data_ramdisk": str(seed_path),
+              "init_data": True,
+              "gpu_addon_enabled": True,
+              "gpu_addon": None,
+              "trust_cache": None,
+              "os_image": str(os_dmg),
+              "app_cryptex_image": str(app_dmg),
+              "trust_modules": trust_mods,
+          }
+          req_path = rt / "request.json"
+          req_path.write_text(json.dumps(req, indent=2) + "\n", encoding="utf-8")
+          subprocess.run([sys.executable, str(unixnu / "scripts/build-boot-runtime.py"), "--request", str(req_path)],
+                         cwd=str(unixnu), check=True)
+          gen = json.loads((rt / "generated.json").read_text(encoding="utf-8"))
+          addon_out = pathlib.Path(gen["gpu_addon"])
+          trust_out = pathlib.Path(gen["trust_cache"])
+          if addon_out != rt / "appsync-addon.bin":
+              addon_out.replace(rt / "appsync-addon.bin")
+          if trust_out != rt / "owner-trust.bundle":
+              trust_out.replace(rt / "owner-trust.bundle")
+          (rt / "dmg_paths.json").write_text(
+              json.dumps({"os_dmg": str(os_dmg), "sys_dmg": str(sys_dmg)}, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+          # Verify generated DBRDISK1 Data seed geometry & APFS volume UUID
+          python3 "${FLASHER_ROOT}/skills/opd2515-ipados27-flasher/scripts/grow_data_seed.py" \
+            --mode inspect \
+            --base "${RT}/data-${DATA_GIB}g.dbr" \
+            --json
+
+          OS_DMG="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["os_dmg"])' "${RT}/dmg_paths.json")"
+          SYS_DMG="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sys_dmg"])' "${RT}/dmg_paths.json")"
+
+          # 2. Stage own-device runtime VFS firmware (`vpu40_1v.mbn` for Iris 4 decode + `sensors_registry.bin` for ADSP IMU/ALS)
+          FW_STAGE="${RUNNER_TEMP}/opd-vfs-fw/firmware"
+          mkdir -p "${FW_STAGE}"
+          cp "${WS}/inputs/video-firmware/vpu40_1v.mbn" "${FW_STAGE}/vpu40_1v.mbn"
+          cp "${WS}/inputs/sensors-registry/sensors_registry.bin" "${FW_STAGE}/sensors_registry.bin"
+          chmod 0644 "${FW_STAGE}/vpu40_1v.mbn" "${FW_STAGE}/sensors_registry.bin"
+          python3 "${UNIXNU}/scripts/addon-add-dir.py" \
+            "${RT}/appsync-addon.bin" "${RT}/appsync-addon.next.bin" \
+            firmware "${FW_STAGE}"
+          mv "${RT}/appsync-addon.next.bin" "${RT}/appsync-addon.bin"
+          rm -rf "${RUNNER_TEMP}/opd-vfs-fw"
+
+          # 3. Compile, 4K-sign, and stage custom BlueTool (`sbin/BlueTool`) so WCN7750 Bluetooth & patch 0047 `/usr/sbin` overlay work
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          BT_STAGE="${RUNNER_TEMP}/opd-bt-stage/sbin"
+          mkdir -p "${BT_STAGE}"
+          xcrun --sdk iphoneos clang -target arm64e-apple-ios27.0 -isysroot "${IOS_SDK}" \
+            -O2 -Wall -Wextra "${WS}/board/opd2515/tools/BlueTool.c" -o "${BT_STAGE}/BlueTool"
+          codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 \
+            --identifier com.apple.BlueTool \
+            --entitlements "${WS}/board/opd2515/tools/BlueTool.entitlements.plist" \
+            "${BT_STAGE}/BlueTool"
+          codesign --verify --strict "${BT_STAGE}/BlueTool"
+          BT_CDHASH="$(codesign --display --verbose=4 "${BT_STAGE}/BlueTool" 2>&1 | awk -F= '/^CDHash=/{print $2}')"
+          [[ -n "${BT_CDHASH}" ]] || { echo "ERROR: Failed to read BlueTool CDHash" >&2; exit 1; }
+          python3 "${UNIXNU}/scripts/addon-add-dir.py" \
+            "${RT}/appsync-addon.bin" "${RT}/appsync-addon.next.bin" \
+            sbin "${BT_STAGE}"
+          mv "${RT}/appsync-addon.next.bin" "${RT}/appsync-addon.bin"
+          python3 "${UNIXNU}/scripts/trust-append-module.py" \
+            "${RT}/owner-trust.bundle" "${RT}/owner-trust.next.bundle" \
+            "${BT_CDHASH}"
+          mv "${RT}/owner-trust.next.bundle" "${RT}/owner-trust.bundle"
+          rm -rf "${RUNNER_TEMP}/opd-bt-stage"
+
+          # 4. Seed `xpc/launchd.plist` from 24A446 OS DMG and stage `opd-debugd` (enables OPDControl 127.0.0.1:2727
+          #    0-button Android reboot, built-in Store 1-tap IPA installer, audio EQ, and ProMotion/TrueTone controls)
+          python3 - "${UNIXNU}" "${OS_DMG}" "${RT}" <<'PY'
+          import pathlib
+          import plistlib
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+
+          unixnu = pathlib.Path(sys.argv[1]).resolve()
+          os_dmg = pathlib.Path(sys.argv[2]).resolve()
+          rt = pathlib.Path(sys.argv[3]).resolve()
+          addon = rt / "appsync-addon.bin"
+
+          with tempfile.TemporaryDirectory(prefix="opd-xpc-seed-") as td:
+              work = pathlib.Path(td)
+              mnt = work / "mnt"
+              mnt.mkdir()
+              attached = plistlib.loads(subprocess.check_output([
+                  "hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mnt), "-plist", str(os_dmg)
+              ]))
+              dev = attached["system-entities"][0]["dev-entry"]
+              try:
+                  src_plist = mnt / "System/Library/xpc/launchd.plist"
+                  xpc_dir = work / "xpc"
+                  xpc_dir.mkdir()
+                  dst_plist = xpc_dir / "launchd.plist"
+                  shutil.copy2(src_plist, dst_plist)
+              finally:
+                  subprocess.run(["hdiutil", "detach", dev], check=True)
+
+              dst_sig = dst_plist.with_suffix(".plist.sig")
+              subprocess.run([
+                  "codesign", "--force", "--sign", "-", "--pagesize", "4096",
+                  "--digest-algorithm", "sha256", "--identifier", "org.unixnu.wifi.launchd-cache",
+                  "--detached", str(dst_sig), str(dst_plist),
+              ], check=True)
+              next_addon = work / "appsync-addon.bin"
+              subprocess.run([
+                  sys.executable, str(unixnu / "scripts/addon-add-dir.py"),
+                  str(addon), str(next_addon), "xpc", str(xpc_dir),
+              ], check=True)
+              shutil.move(str(next_addon), str(addon))
+          PY
+          python3 "${WS}/board/opd2515/tools/opd-debugd/build_and_stage.py" --runtime "${RT}"
+
+          # 5. When boot_profile == "appstore", build & stage AppleAuthStore + AirDrop + MusicBridge + FairPlay helper
+          if [[ "${BOOT_PROFILE}" == "appstore" ]]; then
+            RT_APPSTORE="${RUNNER_TEMP}/opd-rt-appstore"
+            rm -rf "${RT_APPSTORE}"
+            python3 "${UNIXNU}/scripts/build-apple-auth-store.py" \
+              --build \
+              --with-airdrop \
+              --with-music \
+              --fetch-engines \
+              --os-dmg "${OS_DMG}" \
+              --stage \
+              --runtime "${RT}" \
+              --out-dir "${RT_APPSTORE}"
+            cp "${RT_APPSTORE}/appsync-addon.bin" "${RT}/appsync-addon.bin"
+            cp "${RT_APPSTORE}/owner-trust.bundle" "${RT}/owner-trust.bundle"
+            rm -rf "${RT_APPSTORE}"
+          fi
+
+          # 5b. Gate-1 audit: verify 100% of Mach-O binaries (+ xpc/launchd.plist) in appsync-addon.bin
+          #     have matching CDHashes in owner-trust.bundle and owner-signed binaries use 4096-byte pages.
+          python3 - "${UNIXNU}" "${RT}" <<'PY'
+          import importlib.util
+          import pathlib
+          import re
+          import struct
+          import subprocess
+          import sys
+          import tempfile
+
+          unixnu = pathlib.Path(sys.argv[1]).resolve()
+          rt = pathlib.Path(sys.argv[2]).resolve()
+          addon_path = rt / "appsync-addon.bin"
+          trust_path = rt / "owner-trust.bundle"
+
+          data = trust_path.read_bytes()
+          count = struct.unpack_from("<I", data, 0)[0]
+          offsets = list(struct.unpack_from(f"<{count}I", data, 4)) + [len(data)]
+          known = set()
+          for i in range(count):
+              mod = data[offsets[i]:offsets[i + 1]]
+              ver, _, entries = struct.unpack_from("<I16sI", mod, 0)
+              stride = {0: 20, 1: 22, 2: 24}[ver]
+              for j in range(entries):
+                  known.add(mod[24 + j * stride:44 + j * stride].hex())
+
+          spec = importlib.util.spec_from_file_location("addon_add_dir", unixnu / "scripts/addon-add-dir.py")
+          aad = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(aad)
+
+          appsync_meta_path = rt / "appsync-service.json"
+          sys_execs = set()
+          if appsync_meta_path.is_file():
+              import json as _json
+              sys_execs = set(_json.loads(appsync_meta_path.read_text(encoding="utf-8")).get("system_executables", {}).keys())
+          system_prefixes = ("preboot/Cryptexes/App/",)
+          checked = 0
+          with tempfile.TemporaryDirectory(prefix="opd-gate1-") as td:
+              work = pathlib.Path(td)
+              for name, mode, body in aad.read(addon_path):
+                  p = work / name
+                  p.parent.mkdir(parents=True, exist_ok=True)
+                  p.write_bytes(body)
+              for name, mode, body in aad.read(addon_path):
+                  p = work / name
+                  if name == "xpc/launchd.plist":
+                      sig = work / "xpc/launchd.plist.sig"
+                      detail = subprocess.run(
+                          ["codesign", "--display", "--verbose=4", "--detached", str(sig), str(p)],
+                          check=True, capture_output=True, text=True,
+                      ).stderr
+                  elif body[:4] in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+                      detail = subprocess.run(
+                          ["codesign", "--display", "--verbose=4", str(p)],
+                          check=True, capture_output=True, text=True,
+                      ).stderr
+                  else:
+                      continue
+                  m = re.search(r"^CDHash=([0-9a-f]{40})$", detail, re.M)
+                  if not m:
+                      sys.exit(f"ERROR: Gate-1 no CDHash on {name}")
+                  if m.group(1) not in known:
+                      sys.exit(f"ERROR: Gate-1 CDHash {m.group(1)} for {name} missing from owner-trust.bundle")
+                  is_apple_unchanged = (name in sys_execs) or name.startswith(system_prefixes)
+                  if not is_apple_unchanged and "Page size=4096" not in detail:
+                      sys.exit(f"ERROR: Gate-1 owner-signed binary {name} is not 4096-byte page signed")
+                  checked += 1
+          print(f"[Gate-1] PASS: verified {checked} signed addon items against owner-trust.bundle ({len(known)} total hashes)")
+          PY
+
+          # 6. Build owner RSA-3072 VerifiedRoot policies (`OS` + `SystemOS`) into `$TREE/build/verified-root-24A446`
+          python3 "${UNIXNU}/scripts/make-root-policies.py" \
+            --tree "${TREE}" \
+            --output "${TREE}/build/verified-root-24A446" \
+            --window "OS=${OS_DMG}:2F8E6EED-68D5-4261-B8A3-12571BAA2DD4" \
+            --window "SystemOS=${SYS_DMG}:F914C62A-AD00-47C6-8281-5746291C339A"
+
+          # 7. Reclaim ~17.6 GiB of decrypted IPSW DMGs & Rust intermediates BEFORE XNU + LTO compile
+          #    (Keep $TREE/build/verified-root-{OS,SystemOS} [~244 MiB] intact so root_policies.prepare()
+          #     runs full C signature + hashes.bin verification during `./unixnu kernel`.)
+          rm -f "${OS_DMG}" "${SYS_DMG}"
+          rm -rf "${UNIXNU}/build/m2v-target" "${UNIXNU}/.cache/apple-auth-store"
+          echo "=== Disk after runtime & VerifiedRoot build ==="
+          df -h /
+
+      - name: Compile XNU kernel, build payload & OPDControl.ipa, and package dual-boot kits
+        env:
+          DATA_GIB: ${{ inputs.data_gib }}
+          BOOT_PROFILE: ${{ inputs.boot_profile }}
+        run: |
+          set -euo pipefail
+          unset SDKROOT
+          UNIXNU="${WS}/work/UniXNU"
+          REL_RT="out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/runtime"
+
+          cat > "${UNIXNU}/unixnu.local.toml" <<EOF
+          [build]
+          device = "../../board/opd2515"
+          clang_bin = "${LLVM_BIN}"
+          unique_chip_id = "0000060525150001"
+          owner_trust_cache = "${REL_RT}/owner-trust.bundle"
+          gpu_addon = "${REL_RT}/appsync-addon.bin"
+          data_ramdisk = "${REL_RT}/data-${DATA_GIB}g.dbr"
+          EOF
+
+          cd "${UNIXNU}"
+          ./unixnu kernel
+          ./unixnu payload
+
+          cd "${WS}"
+          python3 tools/ios/OPDControl/build_ipa.py --out "${WS}/out/OPDControl.ipa"
+
+          python3 scripts/pack_bootimg.py \
+            --unixnu-efi releases/efi/UniXNU.efi \
+            --payload "work/UniXNU/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/payload/payload.img" \
+            --darwinboot-efi releases/efi/DarwinBoot.efi \
+            --no-identity-bin \
+            --output "${WS}/out/opd2515-ipados27.img"
+
+          ART="${FLASHER_ROOT}/artifact"
+          rm -rf "${ART}"
+          mkdir -p "${ART}"
+
+          # Generate profile-matched unixnu.toml (< 1020 B) and validate with both flasher validators
+          PROFILE_TOML="${RUNNER_TEMP}/unixnu-${BOOT_PROFILE}.toml"
+          python3 - "${FLASHER_ROOT}" "${BOOT_PROFILE}" "${PROFILE_TOML}" <<'PY'
+          import importlib.util
+          import pathlib
+          import re
+          import sys
+
+          flasher_root = pathlib.Path(sys.argv[1]).resolve()
+          profile = sys.argv[2]
+          out_toml = pathlib.Path(sys.argv[3]).resolve()
+
+          skill_dir = flasher_root / "skills/opd2515-ipados27-flasher"
+          tpl = (skill_dir / "resources/unixnu.toml.template").read_text(encoding="utf-8")
+
+          APPSTORE_EXTRA = (
+              "ios-auth-compat=1 ios-store-compat=1 airdrop-compat=1 "
+              "agx-gles=1 music-bridge=1 unixnu-fp-pager=1 dpu-vrr=1"
+          )
+          if profile == "appstore":
+              def _append(m: re.Match[str]) -> str:
+                  base_args = m.group(2).strip()
+                  merged = f"{base_args} {APPSTORE_EXTRA}"
+                  return f'{m.group(1)}"{merged}"'
+              tpl, n = re.subn(r'^(\s*args\s*=\s*)"([^"]*)"', _append, tpl, flags=re.M)
+              if n != 2:
+                  sys.exit(f"ERROR: Expected 2 entry args lines in template, updated {n}")
+          elif profile != "perf":
+              sys.exit(f"ERROR: Unsupported boot_profile {profile!r}")
+
+          for validator_name in ("setup_dualboot_p17.py", "atomic_upgrade_p17.py"):
+              vp = skill_dir / "scripts" / validator_name
+              spec = importlib.util.spec_from_file_location(validator_name[:-3], vp)
+              mod = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(mod)
+              ok, errs = mod.validate_unixnu_toml(tpl)
+              if not ok:
+                  sys.exit(f"ERROR: {validator_name} rejected generated unixnu.toml: {errs}")
+
+          for idx, m in enumerate(re.finditer(r'^\s*args\s*=\s*"([^"]*)"', tpl, flags=re.M), 1):
+              b_len = len(m.group(1).encode("utf-8"))
+              print(f"  [OK] entry #{idx} boot-args length = {b_len} B (< 1020 B limit)")
+          out_toml.write_text(tpl, encoding="utf-8")
+          PY
+
+          # Unpack BOTH first-time full-kit/ and 6-file esp-update/ (with .vroot for self-built RSA-3072 anchor)
+          python3 "${FLASHER_ROOT}/skills/opd2515-ipados27-flasher/scripts/extract_esp_kit.py" \
+            --boot-img "${WS}/out/opd2515-ipados27.img" \
+            --mode full-kit \
+            --include-vroot \
+            --unixnu-toml "${PROFILE_TOML}" \
+            --out "${ART}/full-kit"
+
+          python3 "${FLASHER_ROOT}/skills/opd2515-ipados27-flasher/scripts/extract_esp_kit.py" \
+            --boot-img "${WS}/out/opd2515-ipados27.img" \
+            --mode upgrade-5 \
+            --include-vroot \
+            --unixnu-toml "${PROFILE_TOML}" \
+            --out "${ART}/esp-update"
+
+          # Dry-run validate esp-update/ offline via atomic_upgrade_p17.py
+          python3 "${FLASHER_ROOT}/skills/opd2515-ipados27-flasher/scripts/atomic_upgrade_p17.py" \
+            --upgrade-dir "${ART}/esp-update" \
+            --rotate-to-next \
+            --dry-run \
+            --json
+
+          zstd -T0 -9 -f "${WS}/out/opd2515-ipados27.img" -o "${ART}/opd2515-ipados27.img.zst"
+          cp "${WS}/out/OPDControl.ipa" "${ART}/OPDControl.ipa"
+          cp "${WS}/out/opd2515-ipados-switch-ksu.zip" "${ART}/opd2515-ipados-switch-ksu.zip"
+          if [[ -f "${WS}/out/opd2515-ipados-switch.apk" ]]; then
+            cp "${WS}/out/opd2515-ipados-switch.apk" "${ART}/opd2515-ipados-switch.apk"
+          fi
+
+          (
+            cd "${ART}"
+            find . -maxdepth 2 -type f ! -name 'SHA256SUMS.txt' | sed 's|^\./||' | sort | xargs shasum -a 256 > SHA256SUMS.txt
+          )
+          ls -lh "${ART}" "${ART}/full-kit" "${ART}/esp-update"
+          cat "${ART}/SHA256SUMS.txt"
+
+      - name: Upload personal iPadOS 27 kit artifact (private repo only, 3-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2515-ipados27-personal-${{ inputs.boot_profile }}-${{ inputs.data_gib }}g
+          path: artifact/
+          retention-days: 3
+          if-no-files-found: error

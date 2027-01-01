@@ -95,6 +95,49 @@ python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py \
 
 完整 6 步本地编译、4K 签名、打包与 `gpuprobe=215` / `usbcon` 避坑指南，请阅读 **[BUILD_FROM_SOURCE.md](./skills/opd2515-ipados27-flasher/references/BUILD_FROM_SOURCE.md)**，补丁清单与上游许可证见 **[patches/build72/manifest.json](./patches/build72/manifest.json)** 与 **[patches/build72/LICENSE.md](./patches/build72/LICENSE.md)**（如需旧版，可附加 `--manifest patches/build70/manifest.json`、`--manifest patches/build69/manifest.json`、`--manifest patches/build51_7/manifest.json`、`--manifest patches/build51_3/manifest.json` 或 `--manifest patches/build50/manifest.json`）。
 
+### 没有 Mac 的 Windows / Linux 云端构建装机方案（私有 GitHub Actions + 本地生成 14.67 GiB 根镜像）
+
+手头只有 **Windows** 或 **Linux** 电脑、没有实体 Apple Silicon Mac 的用户，可以直接使用本仓库内置的**个人私有仓库云端构建工作流模板**（[`skills/opd2515-ipados27-flasher/resources/private-personal-build.yml`](./skills/opd2515-ipados27-flasher/resources/private-personal-build.yml)）在 GitHub 官方 `macos-26` Runner 上完成个人内核与刷机包编译，再在本机一键生成 `14.672 GiB` 的 `SHNGROOT v2` 根镜像完成刷机：
+
+1. **导入为你的个人私有仓库（Private）并启用工作流**：
+   - 打开 [`https://github.com/new/import`](https://github.com/new/import)，在旧仓库地址填入 `https://github.com/aigogogo123/opd2515-ipados27-flasher.git`，将仓库权限设为 **`Private`**（不要直接 Public Fork——工作流第 1 步同时校验事件负载与 GitHub API，任何公开仓库都会直接拒绝运行；请勿公开分发编译产物）。
+   - 在你刚导入的**私有仓库**中启用该工作流（任选一种，10 秒搞定）：
+     - **纯网页免 Git 方式**：在私有仓库页面点 **`Add file` → `Create new file`**，文件名填 `.github/workflows/private-personal-build.yml`，将仓库内 [`skills/opd2515-ipados27-flasher/resources/private-personal-build.yml`](./skills/opd2515-ipados27-flasher/resources/private-personal-build.yml) 的全文复制粘贴进去，点 **`Commit changes`**。
+     - **Git 命令行方式**：
+       ```bash
+       mkdir -p .github/workflows
+       cp skills/opd2515-ipados27-flasher/resources/private-personal-build.yml .github/workflows/
+       git add .github/workflows && git commit -m "ci: enable private build" && git push
+       ```
+2. **在 Windows / Linux 上只读提取你自己的平板固件并上传至私有 Release**：
+   将已解锁 BL 并获取 Root 的 **OPPO Pad Mini（`OPD2515`，Android 模式）** 通过 USB 连上电脑，安装 Python 3.9+ 与 `adb`，执行：
+   ```bash
+   python skills/opd2515-ipados27-flasher/scripts/extract_vendor_fw.py --mode build --out ./vendor-fw-build
+   ```
+   将生成的 `./vendor-fw-build` 目录打包为 `opd2515-my-fw.zip`（或 `opd2515-my-fw.tar.gz`，内含本机提取的 `gen80900_gmu.bin`、`gen80900_sqe.fw`、`gen80900_zap.mbn`、`bdwlan.elf`、`regdb.bin`、`vpu40_1v.mbn`、`sensors_registry.bin` 共 7 个文件），在你刚导入的**私有仓库**新建一个 Release，Tag 填 `my-device-fw`，把压缩包作为附件上传（工作流会自动校验并适配不同 ColorOS 小版本的固件哈希与每台机器独立的工厂传感器标定）。
+3. **一键运行云端 `macos-26` 构建并下载刷机包**：
+   进入你私有仓库的 `Actions` → **`Private Personal Build (iPadOS 27)`** → **`Run workflow`**：
+   - `data_gib`：**12+256 GB** 机型推荐选 **`128`**（想给 Android 留更多空间可选 `96` 或 `64`）；**16+512 GB** 机型选 **`306`**。
+   - `boot_profile`：默认选 **`appstore`**（完整集成原生 App Store / Apple ID、隔空投送 AirDrop、OpenGL ES 兼容、音乐桥接与 ProMotion 动态刷新率，启动参数严格 `< 1020 B`；追求极简核心可选 `perf`）。
+   - `firmware_release_tag`：保持默认 `my-device-fw`；`runner`：保持默认 `macos-26`。
+   等待构建完成后，下载名为 `opd2515-ipados27-personal-<profile>-<gib>g` 的 ZIP 产物并解压，里面直接包含：
+   - `full-kit/`（首次 `p17` 无损双系统装机包）
+   - `esp-update/`（已有 `p17` 时的 5 秒原子升级包，含 `.vroot`）
+   - `OPDControl.ipa`（iPadOS 端硬件调节、零按键切回 Android 与内置 9 源应用商店）
+   - `opd2515-ipados-switch.apk` & `opd2515-ipados-switch-ksu.zip`（Android 端零按键切入 iPadOS 27 应用与 KernelSU 模块）
+4. **（仅首次创建 `p16` 时需要）在 Windows / Linux 本地一键生成 14.672 GiB `SHNGROOT v2` 根镜像**：
+   先安装跨平台开源工具 [`blacktop/ipsw`](https://github.com/blacktop/ipsw/releases)（Windows 可执行 `winget install blacktop.ipsw` 或 `scoop install ipsw`，也可直接从 GitHub Releases 下载 `ipsw` 解压进 `PATH`；Linux 从 GitHub Releases 下载对应压缩包），然后在本地预留约 28 GB 可用磁盘空间并运行：
+   ```bash
+   python skills/opd2515-ipados27-flasher/scripts/extract_ipsw_ipados27.py \
+     --mode auto-shngroot \
+     --delete-aea \
+     --vroot-bundle ./full-kit/kernel-stable.macho.vroot \
+     --out ./shngroot-opd2515-24A446.img
+   ```
+   脚本通过纯标准库 HTTP Range 只从 Apple 官方 CDN 按需拉取 `24A446` IPSW 中的 `OS` 与 `Cryptex1,SystemOS` 两个分卷（若你已提前下载好本地 `.ipsw`，可加 `--ipsw ./iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.0.1_24A446_Restore.ipsw`），调用 `ipsw fw aea` 本地解密后立即清理 `.aea` 临时文件，并逐块校验全部 SHA-256 与云端 `kernel-stable.macho.vroot` 签名策略，生成 `15,753,805,824` 字节的 `shngroot-opd2515-24A446.img`（若你的平板此前已写入过 `24A446` 的 `p16` `SHNGROOT v2`，可直接跳过本步）。
+5. **在 Windows / Linux 本地完成备份与刷入**：
+   按下方工作流依次执行 `preflight_check.py` → `backup_device.py --out ./opd2515-backup` → `setup_dualboot_p17.py --backup-dir ./opd2515-backup --payload-dir ./full-kit`（首次无损双系统）或 `atomic_upgrade_p17.py --upgrade-dir ./esp-update --rotate-to-next`（已有 `p17` 的 5 秒原子升级）。
+
 ---
 
 ## 特别鸣谢 & 上游署名 / Special Thanks & Upstream Credits
@@ -186,7 +229,10 @@ SCRIPTS="skills/opd2515-ipados27-flasher/scripts"
 python3 "$SCRIPTS/extract_vendor_fw.py" --mode build --out ./vendor-fw-build --dry-run
 python3 "$SCRIPTS/extract_vendor_fw.py" --mode build --out ./vendor-fw-build
 
-# 0b. Inspect local Apple iPadOS 27 (24A446) IPSW & build deterministic SHNGROOT v2 for p16
+# 0b. Build deterministic 14.672 GiB iPadOS 27 (24A446) SHNGROOT v2 for p16 (1-command cross-platform Windows/Linux/macOS)
+python3 "$SCRIPTS/extract_ipsw_ipados27.py" --mode auto-shngroot --check-only --json
+python3 "$SCRIPTS/extract_ipsw_ipados27.py" --mode auto-shngroot --delete-aea --out ./shngroot-opd2515-24A446.img
+# (Or inspect local .ipsw / assemble from pre-decrypted DMGs + VROOT01 headers:)
 python3 "$SCRIPTS/extract_ipsw_ipados27.py" --mode inspect-ipsw --ipsw ./iPadOS_27.0.1_24A446.ipsw --json
 python3 "$SCRIPTS/extract_ipsw_ipados27.py" --mode build-shngroot \
   --decrypted-dir ./ipsw-decrypted --vroot-dir ./verified-root-24A446 \
