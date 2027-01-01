@@ -1,0 +1,831 @@
+diff --git a/NativeLatchSchedule.h b/NativeLatchSchedule.h
+index 1d1008e..293ad1b 100644
+--- a/NativeLatchSchedule.h
++++ b/NativeLatchSchedule.h
+@@ -13,14 +13,45 @@
+ 
+ namespace native_latch {
+ 
++// Stage-1 coarse-sleep anchor staleness limit: 120 frames (1.0 s @ 120 Hz) on iPadOS kernel so
++// sporadic UI pauses keep Stage-1 coarse sleep instead of falling back to ~30 fine 150 us polls
++// per frame (finishLatch() still self-heals in 1 frame on any overshoot). Keep 16 frames on macOS
++// and host unit tests (test_latch_2stage.cpp).
++#if defined(KERNEL) && (!defined(NATIVE_LEGACY_MACOS) || !NATIVE_LEGACY_MACOS) && !defined(XNU_TARGET_OS_OSX)
++constexpr uint64_t kMaxAnchorFrames = 120ull;
++#else
++constexpr uint64_t kMaxAnchorFrames = 16ull;
++#endif
++
+ struct Config {
+     bool pllEnabled = false;
+     bool twoStageEnabled = false;
+     uint64_t vsyncInterval = 0;  // frame period in mach absolute units
+-    uint64_t leadAbs = 0;        // 300 us in mach absolute units
+-    uint64_t pollAbs = 0;        // 150 us in mach absolute units
++    uint64_t leadAbs = 0;        // lead time before predicted VBLANK (e.g. 300-500 us) in mach absolute units
++    uint64_t pollAbs = 0;        // Stage 2 fine poll interval (150 us) in mach absolute units
++    // Optional XNU kernel-timer coalescing compensation for IOTimerEventSource::wakeAtTime(), which
++    // enters thread_call_enter_delayed_with_leeway(urgency=0) and shifts the hard deadline forward by
++    // slop = min(sleepAbs >> coalesceShift, coalesceMaxAbs) (arm_timer.c: kt_shift=3, kt_ns_max=1ms).
++    // When both are nonzero, Stage 1 solves for the largest sleepAbs whose hard deadline stays <= (rem - leadAbs).
++    // Default 0 disables compensation (preserving exact legacy behavior for existing callers/unit tests).
++    uint32_t coalesceShift = 0;
++    uint64_t coalesceMaxAbs = 0;
+ };
+ 
++// Overflow-free inverse of d -> d + min(d >> shift, maxSlop): returns the largest d <= targetHard
++// such that d + min(d >> shift, maxSlop) <= targetHard (within <= 1 tick of exact).
++inline uint64_t compensateCoalescing(uint64_t targetHard, uint32_t shift, uint64_t maxSlop)
++{
++    if (shift == 0 || shift > 31 || maxSlop == 0)
++        return targetHard;
++    const uint64_t scale = 1ull << shift;
++    const uint64_t denom = scale + 1ull;
++    const uint64_t capThresh = (maxSlop <= UINT64_MAX / denom) ? (maxSlop * denom) : UINT64_MAX;
++    if (targetHard > capThresh)
++        return targetHard - maxSlop;
++    return (targetHard / denom) * scale + ((targetHard % denom) * scale) / denom;
++}
++
+ enum class Mode : uint8_t {
+     LegacyTimeout500US,  // !pllEnabled: setTimeoutUS(500)
+     CoarseWakeAt,        // Stage 1: wakeAtTime(deadline)
+@@ -39,12 +70,12 @@ inline Plan planArm(const Config &cfg, uint64_t vsyncPllAnchor, uint64_t now, bo
+     if (!cfg.pllEnabled)
+         return {Mode::LegacyTimeout500US, 0, false};
+ 
+-    // Stage 1 (coarse sleep): ONLY on initial flip when PLL anchor is fresh (<= 16 frames old)
++    // Stage 1 (coarse sleep): ONLY on initial flip when PLL anchor is fresh (<= kMaxAnchorFrames old)
+     // and predicted next VBLANK is more than (lead + poll = 450 us) away.
+     if (initial && cfg.twoStageEnabled && cfg.vsyncInterval && cfg.leadAbs && cfg.pollAbs &&
+         vsyncPllAnchor && now >= vsyncPllAnchor &&
+-        cfg.vsyncInterval <= UINT64_MAX / 16ull &&
+-        (now - vsyncPllAnchor) <= cfg.vsyncInterval * 16ull &&
++        cfg.vsyncInterval <= UINT64_MAX / kMaxAnchorFrames &&
++        (now - vsyncPllAnchor) <= cfg.vsyncInterval * kMaxAnchorFrames &&
+         cfg.leadAbs <= UINT64_MAX - cfg.pollAbs) {
+         const uint64_t phase = (now - vsyncPllAnchor) % cfg.vsyncInterval;
+         const uint64_t rem = cfg.vsyncInterval - phase;
+@@ -54,6 +85,7 @@ inline Plan planArm(const Config &cfg, uint64_t vsyncPllAnchor, uint64_t now, bo
+             const uint64_t maxSleep = cfg.vsyncInterval > cfg.leadAbs ? cfg.vsyncInterval - cfg.leadAbs : cfg.pollAbs;
+             if (sleepAbs > maxSleep)
+                 sleepAbs = maxSleep;
++            sleepAbs = compensateCoalescing(sleepAbs, cfg.coalesceShift, cfg.coalesceMaxAbs);
+             if (sleepAbs > cfg.pollAbs && sleepAbs <= UINT64_MAX - now)
+                 return {Mode::CoarseWakeAt, now + sleepAbs, true};
+         }
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index a26472a..ebf0a86 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -5,6 +5,11 @@
+ // Reuse the unchanged original generic framebuffer implementation. Unknown
+ // backend leaves stop; this class is not yet a published system display.
+ #include "OriginalLegacyFramebufferABI.h"
++#if (defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS) || (defined(NATIVE_LEGACY_FRAME_INFO) && NATIVE_LEGACY_FRAME_INFO)
++#define NATIVE_LEGACY_HAS_FRAME_INFO 1
++#else
++#define NATIVE_LEGACY_HAS_FRAME_INFO 0
++#endif
+ #include "NativeGOPWire.h"
+ #include "NativeHalfCodes.h"
+ #include "NativeLatchSchedule.h"
+@@ -45,6 +50,10 @@ extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
+ extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surface_height(OSObject *);
+ extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);
+ extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
++// Optional board DPU scanout format + DSPP color pipeline hooks (weak_import so non-OPD2515 targets link cleanly).
++extern "C" void opd2515_dpu_set_scanout_fourcc(uint32_t fourcc) __attribute__((weak_import));
++extern "C" void opd2515_dpu_set_color_matrix_q32(const int64_t *m9_row_major) __attribute__((weak_import));
++extern "C" void opd2515_dpu_set_gamma_table(const uint32_t *rgb3x257) __attribute__((weak_import));
+ extern "C" void native_legacy_frame_observed(unsigned kind,uint64_t count,uint64_t minx,uint64_t miny,uint64_t maxx,uint64_t maxy);
+ extern "C" void native_legacy_frame_colors_observed(const uint32_t *colors,const uint64_t *counts,uint64_t other);
+ extern "C" void native_legacy_swap_validation_observed(bool,unsigned,const void *,const void *);
+@@ -323,6 +332,8 @@ extern "C" {volatile uint64_t native_legacy_center_half[2];}
+ // [3] collectCompletionReports accepted, [4] collect with words[0]!=0, [5] doSwapInfoNotify calls,
+ // [6] last non-zero doSwapInfoNotify IOReturn, [7] doSwapInfoNotify with words[0]!=0.
+ extern "C" {volatile uint64_t native_legacy_c2_stats[8];}
++// Build #47 telemetry: [0] relbufInfo ok, [1] relbufInfo err, [2] premapNextDirectSlot cache hit, [3] premapNextDirectSlot new CB3 map.
++extern "C" {volatile uint64_t native_legacy_b47_stats[4];}
+ extern "C" {volatile uint64_t (*native_legacy_ring)[2]=nullptr;volatile uint32_t native_legacy_ring_cap=0;volatile uint32_t native_legacy_ring_count;volatile uint64_t native_legacy_snap[64][2];volatile uint32_t native_legacy_snap_count;volatile uint32_t native_legacy_swapstat[16];}
+ // What the compositor presents and where each frame goes: swaps accepted with [0] plain 'BGRA', [1] one-plane compressed '&BGA', [2] half-float
+ // 'RGhA'; [3] swaps refused for the surface's format and [4] that format (the last one); frames [5] the display pipes fetch themselves (8-bit
+@@ -372,10 +383,41 @@ extern "C" bool native_legacy_set_refresh_properties(void *display);
+ extern "C" void native_legacy_vsync_observed(unsigned event,unsigned hz);
+ extern "C" uint64_t mach_continuous_time(void);
+ extern "C" void flush_dcache64(addr64_t addr,unsigned count,int phys);
+-// 32-bit BGRA, plain ('BGRA') or in Apple's lossless-compressed spelling ('&BGA', one plane): the GPU that renders the surface here writes plain rows
+-// either way (no compression is implemented), so the bytes are the same.
++// 32-bit 10-bit packed wide-color formats: 'l10r' (MTLPixelFormatBGR10A2Unorm, LE [9:0]=B [19:10]=G [29:20]=R [31:30]=A)
++// and 'R10k' (MTLPixelFormatRGB10A2Unorm, LE [9:0]=R [19:10]=G [29:20]=B [31:30]=A), both 4 bytes/pixel single-plane.
++static constexpr uint32_t kFourccBGRA = 0x42475241u;
++static constexpr uint32_t kFourccL10R = 0x6c313072u;
++static constexpr uint32_t kFourccR10K = 0x5231306bu;
++static inline bool nativeTenBit(uint32_t format,uint32_t planes) {
++    return (format==kFourccL10R || format==kFourccR10K) && !planes;
++}
++static inline uint32_t normalizeScanoutFourcc(uint32_t format) {
++    return (format==kFourccL10R || format==kFourccR10K) ? format : kFourccBGRA;
++}
++static inline uint32_t unpackTenBitPixel(uint32_t px,uint32_t fourcc) {
++    const uint32_t c0=(px & 0x3ffu)>>2;
++    const uint32_t c1=((px>>10) & 0x3ffu)>>2;
++    const uint32_t c2=((px>>20) & 0x3ffu)>>2;
++    if(fourcc==kFourccR10K)return 0xff000000u | (c0<<16) | (c1<<8) | c2;
++    return 0xff000000u | (c2<<16) | (c1<<8) | c0;
++}
++static inline void unpackTenBitPixels(uint32_t *dst,const uint32_t *src,uint32_t count,uint32_t fourcc) {
++    for(uint32_t i=0;i<count;++i)dst[i]=unpackTenBitPixel(src[i],fourcc);
++}
++static bool convertTenBitRows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
++                              uint32_t width,uint32_t height,uint32_t fourcc) {
++    if(dstStride<uint64_t(width)*4 || srcStride<uint64_t(width)*4 || !height ||
++       dstStride*(height-1)+uint64_t(width)*4>dstLength || srcStride*(height-1)+uint64_t(width)*4>srcLength)return false;
++    for(uint32_t y=0;y<height;++y) {
++        const uint32_t *in=reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(src)+srcStride*y);
++        volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*y);
++        for(uint32_t x=0;x<width;++x)out[x]=unpackTenBitPixel(in[x],fourcc);
++    }
++    return true;
++}
++// 32-bit 4 B/px direct-scanout formats: plain 'BGRA', lossless-compressed spelling '&BGA' (one plane), or 10-bit 'l10r'/'R10k' (one plane).
+ static inline bool nativeBgra(uint32_t format,uint32_t planes) {
+-    return (format==0x42475241 && !planes) || (format==0x26424741 && planes<=1);
++    return (format==kFourccBGRA && !planes) || (format==0x26424741u && planes<=1) || nativeTenBit(format,planes);
+ }
+ // 64-bit RGBA half float ('RGhA', one plane): iPadOS 27's render server picks it for this panel's framebuffer once a Metal device renders
+ // (every Metal frame was refused while only BGRA was taken). The copy converts it to the scanout's BGRA (convertHalfRows below).
+@@ -415,13 +457,15 @@ static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstSt
+     }
+     return true;
+ }
+-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+-// macOS: the family's swap-info sender (swap_info_notify_dispatch_gated, bound by the build) and this kernel's own async result
+-// sender (protected in IOUserClient.h).
++#if NATIVE_LEGACY_HAS_FRAME_INFO
++// macOS & iPadOS FrameInfo: the family's swap-info sender (swap_info_notify_dispatch_gated, bound by the build)
++// and this kernel's own async result sender (protected in IOUserClient.h).
+ extern "C" void native_legacy_swap_info_dispatch(void *display,void *blob);
+ extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *display,uint32_t swapID,uint64_t time1,uint64_t time2);
+ IOReturn nativeSendAsyncResult(io_user_reference_t *reference,IOReturn result,io_user_reference_t *args,UInt32 count,IOOptionBits options)
+     __asm("__ZN12IOUserClient28sendAsyncResult64WithOptionsEPyiS0_jj");
++#endif
++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+ // macOS reads the display's modes from its timing and color elements (CoreDisplay, WindowServer): IOAVFamily's constructors, bound
+ // by the build (IOAVVideoTimingElement::withData, ::setColorElements, IOAVVideoColorElement::withCapabilities). The enumerations
+ // are passed as their integer values.
+@@ -540,7 +584,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     uint64_t vsyncInterval=0,vsyncNext=0,vsyncPllAnchor=0,vsyncPllMaxSlew=0;
+     uint64_t measuredPeriod=0,lastConfirmedLatchAbs=0;
+     native_timed_present::PeriodEstimator periodEst={};
+-    uint64_t latchLeadAbs=0,latchPollAbs=0;
++    uint64_t latchLeadAbs=0,latchPollAbs=0,latchCoalesceMaxAbs=0;
+     uint64_t latchCoarseSleeps=0,latchFinePolls=0,latchCoarseOvershoots=0;
+     unsigned vsyncHz=0;
+     bool vsyncArmed=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;
+@@ -700,7 +744,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     }
+     bool presentNotDue(const OriginalLegacySwapRequest *request) {
+         if(!gopTimedPresent || !request || !vsyncInterval || (!vsyncArmed && !latchRequest))return false;
+-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++#if NATIVE_LEGACY_HAS_FRAME_INFO
+         uint64_t requested=0;
+         memcpy(&requested,reinterpret_cast<const unsigned char *>(request)+kRequestSwapInfoA,sizeof(requested));
+         if(!requested)return false;
+@@ -778,17 +822,27 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             NativeLegacyDisplay *display;
+             IOMemoryDescriptor *source;
+             IOMemoryMap *bootMap;
+-            uint32_t width,height,srcStride,dstRowBytes;
++            uint32_t width,height,srcFormat;
++            uint64_t srcStride,srcLen,dstRowBytes;
+             bool ok;
+-        } args={this,nullptr,nullptr,0,0,0,0,false};
++        } args={this,nullptr,nullptr,0,0,0,0,0,0,false};
+         auto beginAction=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {
+             auto *a=static_cast<BeginArgs *>(a0);
+             NativeLegacyDisplay *d=a->display;
+-            if(!d->directOn || d->directBoot || d->shownSlot<0 || !d->bootMapping || !d->shownStride)return kIOReturnSuccess;
++            if(!d->directOn || d->directBoot || d->shownSlot<0 || d->shownSlot>=int(kDirectSlots) || !d->bootMapping)return kIOReturnSuccess;
++            OSObject *surface=d->directSlots[d->shownSlot].surface;
+             IOMemoryDescriptor *source=d->directSlots[d->shownSlot].memory;
++            if(!surface || !source || !d->bootMapping->getVirtualAddress())return kIOReturnSuccess;
++            const uint64_t srcStride=native_legacy_surface_stride(surface);
++            const uint64_t srcAlloc=native_legacy_surface_allocation(surface);
++            const uint64_t srcLen=source->getLength();
++            const uint64_t dstLen=d->bootMapping->getLength();
+             PE_Video video={};uint32_t width=0,height=0;d->getDisplayDimensions(&width,&height);
+-            if(!source || PE_current_console(&video) || video.v_baseAddr!=d->bootMapping->getPhysicalAddress() ||
+-               video.v_width!=width || video.v_height!=height || video.v_rowBytes<uint64_t(width)*4)return kIOReturnSuccess;
++            if(!native_legacy_surface_bounds(width,height,srcStride,srcAlloc,srcLen) ||
++               native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
++               PE_current_console(&video) || video.v_baseAddr!=d->bootMapping->getPhysicalAddress() ||
++               video.v_width!=width || video.v_height!=height ||
++               !native_legacy_surface_bounds(width,height,video.v_rowBytes,dstLen,dstLen))return kIOReturnSuccess;
+             if(!d->snapshotPin.begin(d->shownSlot,source))return kIOReturnSuccess;
+             source->retain();
+             d->bootMapping->retain();
+@@ -796,8 +850,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             a->bootMap=d->bootMapping;
+             a->width=width;
+             a->height=height;
+-            a->srcStride=d->shownStride;
+-            a->dstRowBytes=uint32_t(video.v_rowBytes);
++            a->srcFormat=native_legacy_surface_format(surface);
++            a->srcStride=srcStride;
++            a->srcLen=srcLen;
++            a->dstRowBytes=video.v_rowBytes;
+             a->ok=true;
+             return kIOReturnSuccess;
+         };
+@@ -805,9 +861,36 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         if(!args.ok)return;
+         uint8_t *out=reinterpret_cast<uint8_t *>(args.bootMap->getVirtualAddress());
+         const uint64_t outLen=args.bootMap->getLength();
++        const uint64_t liveSrcLen=args.source->getLength();
++        const uint64_t srcLen=liveSrcLen<args.srcLen?liveSrcLen:args.srcLen;
+         const uint64_t rowBytes=uint64_t(args.width)*4;
+-        for(uint32_t y=0;y<args.height && uint64_t(y+1)*args.dstRowBytes<=outLen;++y)
+-            if(args.source->readBytes(uint64_t(y)*args.srcStride,out+uint64_t(y)*args.dstRowBytes,rowBytes)!=rowBytes)break;
++        if(out && rowBytes<=outLen && rowBytes<=srcLen) {
++            if(args.srcFormat==kFourccL10R || args.srcFormat==kFourccR10K) {
++                uint32_t chunk[64];
++                for(uint32_t y=0;y<args.height;++y) {
++                    const uint64_t dstOff=uint64_t(y)*args.dstRowBytes;
++                    const uint64_t srcOff=uint64_t(y)*args.srcStride;
++                    if(dstOff>outLen-rowBytes || srcOff>srcLen-rowBytes)break;
++                    uint32_t *dstRow=reinterpret_cast<uint32_t *>(out+dstOff);
++                    uint32_t x=0;
++                    while(x<args.width) {
++                        const uint32_t n=(args.width-x>64u)?64u:(args.width-x);
++                        const uint64_t nb=uint64_t(n)*4u;
++                        if(args.source->readBytes(srcOff+uint64_t(x)*4u,chunk,nb)!=nb){x=0;break;}
++                        unpackTenBitPixels(dstRow+x,chunk,n,args.srcFormat);
++                        x+=n;
++                    }
++                    if(x<args.width)break;
++                }
++            } else {
++                for(uint32_t y=0;y<args.height;++y) {
++                    const uint64_t dstOff=uint64_t(y)*args.dstRowBytes;
++                    const uint64_t srcOff=uint64_t(y)*args.srcStride;
++                    if(dstOff>outLen-rowBytes || srcOff>srcLen-rowBytes)break;
++                    if(args.source->readBytes(srcOff,out+dstOff,rowBytes)!=rowBytes)break;
++                }
++            }
++        }
+         auto endAction=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
+             auto *d=static_cast<NativeLegacyDisplay *>(owner);
+             const auto rel=d->snapshotPin.end();
+@@ -1025,6 +1108,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             kickSwapQueue();
+         }
+     }
++    static void syncScanoutFourccRaw(uint32_t fourcc) {
++        if(&opd2515_dpu_set_scanout_fourcc)opd2515_dpu_set_scanout_fourcc(fourcc);
++    }
++    static void syncScanoutFourcc(OSObject *surface) {
++        if(surface)syncScanoutFourccRaw(normalizeScanoutFourcc(native_legacy_surface_format(surface)));
++    }
+     void flipStagedNow() {
+         if(!stagedRequest || stagedSlot<0)return;
+         if(stagedRequest!=pendingSwapRequest()) {
+@@ -1036,6 +1125,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         }
+         const OriginalLegacySwapRequest *request=stagedRequest;
+         const int slot=stagedSlot;
++        if(primary)syncScanoutFourcc(directSlots[slot].surface);
+         const uint32_t stride=stagedStride;
+         if(phase1) {
+             pendingContentHash=stagedContentHash;
+@@ -1107,6 +1197,32 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         noteScanTaken(next,directSlots[slot].memory);
+         advanceStagedFence();
+     }
++    // Pre-populate SMMU CB3 slot cache for Swap N+1 while Swap N waits on its GPU fence
++    // (transferred && !latchRequest && fenceFor). Intentionally leaves stagedRequest,
++    // takenSwaps/ScanReturn, and fenceFor untouched so Swap N's fence & ordering stay intact.
++    void premapNextDirectSlot() {
++        if(!gopDirectPipeline || !directOn || latchRequest || stagedRequest || gpuBypass || !fenceFor)return;
++        if(!logicalPM || !bootMapping || !primary)return;
++        const OriginalLegacySwapRequest *next=queuedAfter(fenceFor);
++        if(!next || !isValidated(next))return;
++        OSObject *surface=nullptr;
++        memcpy(&surface,reinterpret_cast<const unsigned char *>(next)+kRequestSurfaces,sizeof(surface));
++        if(!surface || !surface->metaCast("IOSurface"))return;
++        IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
++        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
++        const uint64_t sourceStride=native_legacy_surface_stride(surface);
++        const uint64_t allocation=native_legacy_surface_allocation(surface);
++        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
++        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
++           !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||
++           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
++           !nativeBgra(format,planes))return;
++        const uint32_t mapsBefore=native_legacy_direct[1];
++        if(directSlot(surface,memory)>=0) {
++            if(native_legacy_direct[1]>mapsBefore) native_legacy_b47_stats[3]=native_legacy_b47_stats[3]+1;
++            else native_legacy_b47_stats[2]=native_legacy_b47_stats[2]+1;
++        }
++    }
+     void armLatchTimer(bool initial) {
+         if(!latchTimer)return;
+         if(!gopVsyncPll) {
+@@ -1115,7 +1231,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             return;
+         }
+         const uint64_t now=mach_absolute_time();
+-        const native_latch::Config cfg={gopVsyncPll,gopLatch2Stage,vsyncInterval,latchLeadAbs,latchPollAbs};
++        const native_latch::Config cfg={gopVsyncPll,gopLatch2Stage,vsyncInterval,latchLeadAbs,latchPollAbs,3u,latchCoalesceMaxAbs};
+         const native_latch::Plan plan=native_latch::planArm(cfg,vsyncPllAnchor,now,initial);
+         latchCoarseWake=plan.coarseWake;
+         switch(plan.mode) {
+@@ -1139,9 +1255,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             break;
+         }
+     }
+-    static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
+-    void latchTick() {
++    static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick(true);}
++    void latchTick(bool fromTimer=false) {
+         if(!latchRequest)return;
++        // PR #30: genuine HW VBlank IRQ calls latchTick() after cancelling latchTimer; clear
++        // latchCoarseWake before finishLatch() so it never triggers a false CoarseOvershoot or
++        // resets vsyncPllAnchor=0 (and any chained flip kicked synchronously inside latchTick()
++        // preserves its newly-armed latchCoarseWake). Timer expirations pass fromTimer=true.
++        if(!fromTimer)latchCoarseWake=false;
+         const uint64_t latchNow=mach_absolute_time();
+         uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
+         const uint32_t flush=mdp[kCtlFlush/4];
+@@ -1153,7 +1274,6 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             __atomic_store_n(&native_legacy_latch_stats[2],latchCoarseOvershoots,__ATOMIC_RELAXED);
+         }
+         if(late)native_legacy_direct[3]=native_legacy_direct[3]+1;
+-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+         if(!pending) {
+             if(!late && vsyncInterval) {
+                 if(periodEst.observe(latchNow,lastConfirmedLatchAbs,vsyncInterval)) {
+@@ -1164,6 +1284,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+                 periodEst.spanCount=0;
+                 lastConfirmedLatchAbs=0;
+             }
++#if NATIVE_LEGACY_HAS_FRAME_INFO
+             uint64_t requested=0;
+             memcpy(&requested,reinterpret_cast<const unsigned char *>(latchRequest)+kRequestSwapInfoA,sizeof(requested));
+             const uint64_t nowCont=mach_continuous_time();
+@@ -1171,11 +1292,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             const uint64_t shownCont=native_timed_present::continuousTime(latchNow,nowAbs,nowCont);
+             const unsigned bin=native_timed_present::lagBin(requested,shownCont,vsyncInterval);
+             __atomic_fetch_add(&native_legacy_frame_lag[bin],1u,__ATOMIC_RELAXED);
++#endif
+         } else {
+             periodEst.spanCount=0;
+             lastConfirmedLatchAbs=0;
+         }
+-#endif
+         if(phase1) {
+             const uint64_t confirmNow = nowUs();
+             const unsigned rate = vsyncHz ? vsyncHz : native_legacy_refresh_hz();
+@@ -1257,6 +1378,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         native_legacy_direct[5]=native_legacy_direct[5]+us;
+         const int prevShown=shownSlot;
+         shownSlot=pendingSlot;pendingSlot=-1;
++        shownStride=(shownSlot>=0 && shownSlot<int(kDirectSlots) && directSlots[shownSlot].surface)
++            ? uint32_t(native_legacy_surface_stride(directSlots[shownSlot].surface)) : 0;
+         stat(10);note(5,shownSlot,latchRequest);
+         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
+         const uint64_t confirmedTime=pending?0:latchNow;
+@@ -1285,6 +1408,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         if(latchTimer)latchTimer->cancelTimeout();
+         vsyncPllAnchor=0;
+         if(phase1)lastConfirmedLatchUs=0;
++        if(primary)syncScanoutFourccRaw(kFourccBGRA);
+         flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;
+         native_legacy_direct[8]=native_legacy_direct[8]+1;
+     }
+@@ -1309,7 +1433,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         vsyncNext+=vsyncInterval;
+         if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}
+         if(gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor &&
+-           now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=vsyncInterval*16ull && vsyncNext>vsyncPllAnchor) {
++           now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=vsyncInterval*native_latch::kMaxAnchorFrames && vsyncNext>vsyncPllAnchor) {
+             const uint64_t rem=(vsyncNext-vsyncPllAnchor)%vsyncInterval;
+             if(rem<=vsyncInterval/2) {
+                 uint64_t step=rem/2;
+@@ -1339,8 +1463,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         if(loop->addEventSource(timer)!=kIOReturnSuccess){timer->release();return;}
+         nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);
+         nanoseconds_to_absolutetime(500000ull,&vsyncPllMaxSlew);
+-        nanoseconds_to_absolutetime(300000ull,&latchLeadAbs);
++        nanoseconds_to_absolutetime(500000ull,&latchLeadAbs);
+         nanoseconds_to_absolutetime(150000ull,&latchPollAbs);
++        nanoseconds_to_absolutetime(1000000ull,&latchCoalesceMaxAbs);
+         if(vsyncInterval && vsyncPllMaxSlew>vsyncInterval/4)vsyncPllMaxSlew=vsyncInterval/4;
+         vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);
+         // A client may already have registered: arm under the gate, like the registration does.
+@@ -1414,6 +1539,17 @@ public:
+         OriginalLegacyStateRequest request={1,0,0,1,1,{}};
+         applyStateRequest(&request,false);
+     }
++    int applyStateRequest(OriginalLegacyStateRequest *req,bool flag) override {
++        const int rc=IOMobileFramebufferLegacy::applyStateRequest(req,flag);
++#if !defined(NATIVE_LEGACY_MACOS) || !NATIVE_LEGACY_MACOS
++        if(primary && logicalPM && bootMapping && req && !req->skipPowered) {
++            const unsigned long ord=req->powered?1UL:0UL;
++            native_legacy_pm_observed(3,kIOReturnSuccess,ord);
++            native_legacy_pm_observed(4,kIOReturnSuccess,ord);
++        }
++#endif
++        return rc;
++    }
+     bool start(IOService *provider) override {
+         unsigned observe=0;
+         phase1=PE_parse_boot_argn("phase1-obs",&observe,sizeof observe) && observe==1;
+@@ -1534,6 +1670,10 @@ public:
+                 tryStageNext();
+                 return;
+             }
++            if(gopDirectPipeline && directOn && !latchRequest && fenceFor && !stagedRequest) {
++                premapNextDirectSlot();
++                return;
++            }
+             stat(2);return;
+         }
+         const OriginalLegacySwapRequest *request=pendingSwapRequest();
+@@ -1624,8 +1764,13 @@ public:
+         }
+         if(directOn && !half && !gpuBypass && !latchRequest) {
+             const int slot=directSlot(surface,memory);
+-            if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
++            if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {
++                transferred=true;
++                if(gopDirectPipeline)premapNextDirectSlot();
++                return;
++            }
+             if(slot>=0) {
++                if(primary)syncScanoutFourcc(directSlots[slot].surface);
+                 if(phase1) {
+                     bool obs5Valid=false, readErr=false;
+                     sampleSurfaceDigest(directSlots[slot].memory, sourceStride, width, height,
+@@ -1693,6 +1838,21 @@ public:
+             finishTransfer(request,false,mach_absolute_time());
+             return;
+         }
++        if(nativeTenBit(format,planes)) {
++            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
++            uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
++            if(!convertTenBitRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
++                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,format)) {
++                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
++            }
++            __asm__ volatile("dsb sy" ::: "memory");
++            {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
++            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(8);
++            obsPath(4);
++            native_legacy_transfer_observed(kIOReturnSuccess,request,length);
++            finishTransfer(request,false,mach_absolute_time());
++            return;
++        }
+         if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+             bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
+             source->getLength(),sourceStride,width,height)) {
+@@ -1765,8 +1925,8 @@ public:
+         scanReturnRetired(request);
+         stat(11);note(6,-1,request);
+         removeValidated(request);
+-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+-        // Verified against macOS 26C5035r IOMobileFramebuffer.framework: _iomfb_SwapSetTimestamps converts
++#if NATIVE_LEGACY_HAS_FRAME_INFO
++        // Verified against macOS 26C5035r & iPadOS 24A446 IOMobileFramebuffer.framework: _iomfb_SwapSetTimestamps converts
+         // Requested_presentation abs->cont via _kern_ingest_timestamp (0x1b5edca10), and _FrameInfoNotifyFunc
+         // (0x1b5ee0b28) -> _adjust_ni_timestamp (0x1b5edfedc) -> _kern_egest_timestamp (0x1b5edca54) converts
+         // Presentation_time & Requested_presentation cont->abs (matching SwitchFrameInfo.h:10-13).
+@@ -1826,8 +1986,8 @@ public:
+ #endif
+     }
+ #endif
+-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+-    // macOS: the family calls this slot (notify_swap_done_gated) as the current swap completes. Its swap info goes to the clients
++#if NATIVE_LEGACY_HAS_FRAME_INFO
++    // macOS & iPadOS: the family calls this slot (notify_swap_done_gated) as the current swap completes. Its swap info goes to the clients
+     // that asked for it (swap_info_notify_dispatch_gated, which calls doSwapInfoNotify per request) unless notifications are held,
+     // then the held ones go first. Layout and words as the virtual-machine display fills them: swap ID, then the family's swap time,
+     // 0, and the swap's two completion words.
+@@ -1862,7 +2022,11 @@ public:
+         if(!swap || dropped)return kIOReturnUnsupported;
+         if(swapID && legacyRelbufInfoEnabled()) {
+             const uint64_t absTs=pendingSwapAbsTime?pendingSwapAbsTime:mach_absolute_time();
+-            (void)native_legacy_relbufinfo_notify_dispatch(this,swapID,absTs,absTs);
++            const IOReturn relErr=native_legacy_relbufinfo_notify_dispatch(this,swapID,absTs,absTs);
++            if(primary) {
++                if(relErr==kIOReturnSuccess) native_legacy_b47_stats[0]=native_legacy_b47_stats[0]+1;
++                else native_legacy_b47_stats[1]=native_legacy_b47_stats[1]+1;
++            }
+         }
+         SwapInfo &info=swapInfo[swapInfoWrite];
+         info={};info.swapID=swapID;
+@@ -1872,7 +2036,7 @@ public:
+         if(info.words[0])native_legacy_c2_stats[4]=native_legacy_c2_stats[4]+1;
+         memcpy(&info.words[2],swap+kRequestSwapInfoA,8);
+         uint32_t second=0;memcpy(&second,swap+kRequestSwapInfoB,4);info.words[3]=second;
+-        uint16_t held=0;memcpy(&held,self+kLegacySwapInfoHeld,2);
++        uint16_t held=0;if(kLegacySwapInfoHeld)memcpy(&held,self+kLegacySwapInfoHeld,2);
+         if(held){
+             const unsigned next=(swapInfoWrite+1)%kSwapInfoRing;
+             if(next==swapInfoRead)swapInfoRead=(swapInfoRead+1)%kSwapInfoRing;
+@@ -2045,7 +2209,7 @@ public:
+         native_legacy_c2_stats[0]=native_legacy_c2_stats[0]+1;
+         if(!count || !key || !mask)return kIOReturnBadArgument;
+         *count=0;*mask=0;bzero(key,64);
+-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++#if NATIVE_LEGACY_HAS_FRAME_INFO
+         if(!legacyFrameInfoEnabled())return kIOReturnUnsupported;
+         static const char kKeys[3][24] __attribute__((section("__DATA_CONST,__const")))={
+             "Presentation_time",
+@@ -2097,12 +2261,17 @@ public:
+                 // state stays unplugged, WindowServer keeps this display disabled and composites a virtual main display (macOS-DroidVM).
+                 if(valid && legacyRelbufInfoEnabled())setProperty("SupportRelbufInfoCb",1ULL,32);
+                 if(valid)native_legacy_hotplug_notify(this,1);
++#elif defined(NATIVE_LEGACY_PROTECTION_BITS) && NATIVE_LEGACY_PROTECTION_BITS
++                if(valid && !publishIosDisplayAttributes(width,height))IOLog("NativeLegacyDisplay: iOS display attributes not published\n");
++#if NATIVE_LEGACY_HAS_FRAME_INFO
++                if(valid && legacyRelbufInfoEnabled())setProperty("SupportRelbufInfoCb",1ULL,32);
++#endif
+ #endif
+             }
+         }
+         OSSafeReleaseNULL(mapping);return valid;
+     }
+-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++#if (defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS) || (defined(NATIVE_LEGACY_PROTECTION_BITS) && NATIVE_LEGACY_PROTECTION_BITS)
+     static bool putNumber(OSDictionary *d,const char *key,uint64_t value,unsigned bits=32) {
+         OSNumber *n=OSNumber::withNumber(value,bits);bool ok=n && d->setObject(key,n);OSSafeReleaseNULL(n);return ok;
+     }
+@@ -2117,6 +2286,41 @@ public:
+     static bool putPoint(OSDictionary *d,const char *key,uint32_t x,uint32_t y) {
+         OSDictionary *v=point(x,y);bool ok=v && d->setObject(key,v);OSSafeReleaseNULL(v);return ok;
+     }
++#endif
++#if defined(NATIVE_LEGACY_PROTECTION_BITS) && NATIVE_LEGACY_PROTECTION_BITS && !(defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS)
++    // sRGB display attributes for iPadOS 27 QuartzCore (IOMFBDisplay::update_framebuffer_locked): Q16.16 CIE 1931 xy primaries
++    // matching sRGB (R 0.640/0.330, G 0.300/0.600, B 0.150/0.060), D65 white (0.3127/0.3290), gamma 2.2 (144179).
++    // Keeps QuartzCore on 8-bit BGRA offscreen blurs instead of unsupported XR10 ('w30r'/'b3a8').
++    bool publishIosDisplayAttributes(uint32_t width,uint32_t height) {
++        OSDictionary *attributes=OSDictionary::withCapacity(12),*product=OSDictionary::withCapacity(6),*chromaticity=OSDictionary::withCapacity(3);
++        OSDictionary *white=point(20493,21561);
++        bool done=false;
++        do {
++            if(!attributes || !product || !chromaticity || !white)break;
++            if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||
++               !putString(product,"ProductName","UniXNU Display"))break;
++            if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||
++               !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;
++            if(!attributes->setObject("SupportsPQEOTF",kOSBooleanFalse) ||
++               !attributes->setObject("ProductAttributes",product) ||
++               !attributes->setObject("Chromaticity",chromaticity) ||
++               !attributes->setObject("DefaultColorSpaceIsSRGB",kOSBooleanTrue) ||
++               !attributes->setObject("DefaultWhitePoint",white) ||
++               !putNumber(attributes,"NativeFormatHorizontalPixels",width) ||
++               !putNumber(attributes,"NativeFormatVerticalPixels",height) ||
++               !putNumber(attributes,"PreciseAspectRatio",((uint64_t)width<<16)/height))break;
++            uint32_t pitch=0;
++            if(getDotPitch(&pitch)==kIOReturnSuccess && pitch) {
++                if(!putNumber(attributes,"MaxHorizontalImageSize",(width*254ULL/pitch+50)/100) ||
++                   !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;
++            }
++            done=setProperty("DisplayAttributes",attributes) && setProperty("IOMFBSupportsICC",kOSBooleanFalse);
++        } while(false);
++        OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);
++        return done;
++    }
++#endif
++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+     // The display as macOS reads it: one timing element and one color element, the display attributes, the transport and the
+     // source and scaling limits, as the virtual-machine display (AppleParavirtDisplay) publishes them for its single mode.
+     // What is measured: the active size is the GOP mode this backend scans out, the refresh rate is the rate of its own refresh
+@@ -2284,7 +2488,6 @@ public:
+     // Family slots whose IOMobileFramebufferLegacy code answers kIOReturnUnsupported and that macOS's display clients call to bring
+     // the display up, implemented as the virtual-machine display does. The mode is the one color and timing element published
+     // above; the active size stays the GOP mode the backend scans out.
+-    uint32_t colorRemapMode=6;   // what the family's get_color_remap_mode answers before any change
+     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
+         if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
+         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+@@ -2292,12 +2495,39 @@ public:
+         return kIOReturnSuccess;
+     }
+     IOReturn setDisplayDevice(uint32_t) override {return kIOReturnSuccess;}
+-    // No gamma hardware: the scanout is the surface as given. The family's get_gamma_table keeps answering unsupported.
+-    IOReturn setGammaTable(void *) override {return kIOReturnSuccess;}
++#endif
++#if (defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS) || (defined(NATIVE_LEGACY_PROTECTION_BITS) && NATIVE_LEGACY_PROTECTION_BITS)
++    // IOMobileFramebufferUserClient sel 0x45 (SwapSetColorMatrix) passes `structIn + 8` when non-null:
++    // 3 Q32.32 pre-offsets, 9 row-major Q32.32 3x3 matrix coefficients, and 3 Q32.32 post-offsets (0x78 bytes).
++    struct SwapColorMatrixPayload {
++        int64_t preOffset[3];
++        int64_t matrix[9];
++        int64_t postOffset[3];
++    };
++    static_assert(sizeof(SwapColorMatrixPayload)==0x78,"IOMFB swapSetColorMatrix payload layout");
++    uint32_t colorRemapMode=6;   // what the family's get_color_remap_mode answers before any change
++    IOReturn setGammaTable(void *table) override {
++        if(primary && &opd2515_dpu_set_gamma_table)
++            opd2515_dpu_set_gamma_table(static_cast<const uint32_t *>(table));
++        return kIOReturnSuccess;
++    }
+     IOReturn setColorRemapMode(uint32_t mode) override {colorRemapMode=mode;return kIOReturnSuccess;}
+     IOReturn getColorRemapMode(uint32_t *mode) override {if(!mode)return kIOReturnBadArgument;*mode=colorRemapMode;return kIOReturnSuccess;}
+-    // No color matrix hardware either; the compositor's matrix is accepted, as the virtual-machine display accepts it.
+-    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return kIOReturnSuccess;}
++    IOReturn swapSetColorMatrix(void *payload,uint32_t,uint32_t) override {
++        if(primary && &opd2515_dpu_set_color_matrix_q32) {
++            const int64_t *m=payload?static_cast<const SwapColorMatrixPayload *>(payload)->matrix:nullptr;
++            opd2515_dpu_set_color_matrix_q32(m);
++        }
++        return kIOReturnSuccess;
++    }
++#endif
++#if defined(NATIVE_LEGACY_PROTECTION_BITS) && NATIVE_LEGACY_PROTECTION_BITS
++    // IOMobileFramebufferUserClient sel 0x37 (SetMatrix): scalarInput[0]=matrixType, structureInput=9 row-major Q32.32 int64_t (0x48 bytes).
++    IOReturn setMatrix(uint32_t,const int64_t *matrix) override {
++        if(primary && &opd2515_dpu_set_color_matrix_q32)
++            opd2515_dpu_set_color_matrix_q32(matrix);
++        return kIOReturnSuccess;
++    }
+ #endif
+ #define LEAF(n) __attribute__((noreturn,noinline)) void opaque##n() override { native_legacy_backend_guard(n,this,__builtin_return_address(0)); }
+     NATIVE_LEGACY_LEAVES(LEAF)
+diff --git a/Test/test_latch_2stage.cpp b/Test/test_latch_2stage.cpp
+index ba983ef..16d101c 100644
+--- a/Test/test_latch_2stage.cpp
++++ b/Test/test_latch_2stage.cpp
+@@ -289,12 +289,15 @@ struct FakeLatchDisplay {
+         armLatchTimer(true);
+     }
+ 
+-    // Fire the armed latchTimer at (timerDeadline + jitterTicks). Returns true iff latch completed.
+-    bool fireLatchTimer(uint64_t jitterTicks = 0)
++    // Mirrors NativeLegacyDisplay::latchTick(bool fromTimer=false): timer expirations pass
++    // fromTimer=true; real HW VBlank IRQ calls latchTick() (fromTimer=false) after cancelling
++    // latchTimer so latchCoarseWake is cleared before finishLatch() and a chained next flip
++    // kicked synchronously inside latchTick() preserves its newly-armed latchCoarseWake.
++    bool latchTick(bool fromTimer = false, bool chainNextFlip = false)
+     {
+-        assert(timerArmed && latchRequest);
+-        timerArmed = false;
+-        nowAbs = timerDeadline + jitterTicks;
++        assert(latchRequest);
++        if (!fromTimer)
++            latchCoarseWake = false;
+         const uint64_t latchNow = nowAbs;
+         const uint64_t ns = ((latchNow - latchStart) * 1000ull) / 24ull;  // 24 MHz -> ns
+         const bool pending = forceStuckFlush || (latchNow < flipTargetVblank);
+@@ -310,9 +313,38 @@ struct FakeLatchDisplay {
+         if (late)
+             ++lateCount;
+         latchRequest = false;
++        if (chainNextFlip) {
++            // Mirror kickSwapQueue() / flipStagedNow() kicking the next swap synchronously inside latchTick().
++            nowAbs += usTo24MHz(20);
++            submitFlip();
++        }
+         return true;
+     }
+ 
++    // Fire the armed latchTimer at (timerDeadline + jitterTicks). Returns true iff latch completed.
++    bool fireLatchTimer(uint64_t jitterTicks = 0)
++    {
++        assert(timerArmed && latchRequest);
++        timerArmed = false;
++        nowAbs = timerDeadline + jitterTicks;
++        return latchTick(/*fromTimer=*/true);
++    }
++
++    // Mirrors NativeLegacyDisplay::hwVblankTick(): real HW VBlank IRQ cancels latchTimer and calls
++    // latchTick() (fromTimer=false) so genuine HW-TE latches are never misclassified as CoarseOvershoot.
++    bool hwVblankTick(uint64_t hwTs, uint64_t workLoopDelayTicks = usTo24MHz(20), bool chainNextFlip = false)
++    {
++        const uint64_t now = hwTs ? hwTs : nowAbs;
++        nowAbs = now + workLoopDelayTicks;
++        if (gopVsyncPll)
++            vsyncPllAnchor = now;
++        if (latchRequest) {
++            timerArmed = false;
++            return latchTick(/*fromTimer=*/false, chainNextFlip);
++        }
++        return false;
++    }
++
+     // Mirrors NativeLegacyDisplay clean state transitions.
+     void directToBoot()
+     {
+@@ -557,6 +589,99 @@ void testKillSwitchesAndABReduction()
+     assert(!pllOff.latchCoarseWake);
+ }
+ 
++void testHwVblankNoCoarseOvershoot()
++{
++    // 1. Single & 20-frame steady state where real HW VBlank IRQ fires before coarse latchTimer expires:
++    //    MUST NOT misclassify as CoarseOvershoot, MUST NOT reset vsyncPllAnchor to 0, and MUST keep
++    //    Stage 1 coarse sleep active on every subsequent frame (0 fine polls!).
++    {
++        FakeLatchDisplay d;
++        d.hwVblankEpoch = 10000000ull;
++        d.vsyncPllAnchor = d.hwVblankEpoch + usTo24MHz(400);  // slightly late anchor -> coarse deadline > HW VBlank
++        for (unsigned f = 0; f < 20; ++f) {
++            const uint64_t frameBase = d.hwVblankEpoch + uint64_t(f) * kPeriod120Hz;
++            d.nowAbs = frameBase + usTo24MHz(2000);
++            const uint64_t coarseBefore = d.latchCoarseSleeps;
++            const uint64_t fineBefore = d.latchFinePolls;
++            d.submitFlip();
++            assert(d.timerArmed && d.latchCoarseWake);
++            assert(d.latchCoarseSleeps == coarseBefore + 1);
++            assert(d.latchFinePolls == fineBefore);
++
++            // Real HW VBlank IRQ fires at exact flipTargetVblank before latchTimer expires.
++            const bool done = d.hwVblankTick(d.flipTargetVblank, usTo24MHz(20));
++            assert(done);
++            assert(!d.timerArmed);
++            assert(!d.latchRequest);
++            assert(!d.latchCoarseWake);
++            assert(d.latchCoarseOvershoots == 0);
++            assert(d.vsyncPllAnchor != 0);
++            assert(d.vsyncPllAnchor == d.flipTargetVblank + usTo24MHz(20));
++            assert(d.latchFinePolls == fineBefore);
++        }
++        assert(d.latchCoarseSleeps == 20);
++        assert(d.latchFinePolls == 0);
++        assert(d.latchCoarseOvershoots == 0);
++    }
++
++    // 2. HW VBlank fires while flush is still pending (e.g. early TE before flush latches):
++    //    clears latchCoarseWake, hands off to Stage 2 fine poll, keeps vsyncPllAnchor locked, 0 overshoots.
++    {
++        FakeLatchDisplay d;
++        d.hwVblankEpoch = 20000000ull;
++        d.vsyncPllAnchor = d.hwVblankEpoch;
++        d.nowAbs = d.hwVblankEpoch + usTo24MHz(2000);
++        d.submitFlip();
++        assert(d.timerArmed && d.latchCoarseWake);
++        // Simulate HW VBlank slightly before flipTargetVblank (pending == true).
++        const uint64_t earlyTs = d.flipTargetVblank - usTo24MHz(100);
++        const bool doneEarly = d.hwVblankTick(earlyTs, usTo24MHz(10));
++        assert(!doneEarly);
++        assert(d.latchRequest && d.timerArmed && !d.latchCoarseWake);
++        assert(d.vsyncPllAnchor == earlyTs);
++        assert(d.latchCoarseOvershoots == 0);
++        // Stage 2 fine poll finishes cleanly with AnchorLocked and 0 overshoots.
++        while (!d.fireLatchTimer(0)) {}
++        assert(!d.latchRequest && !d.latchCoarseWake);
++        assert(d.vsyncPllAnchor >= d.flipTargetVblank);
++        assert(d.latchCoarseOvershoots == 0);
++    }
++
++    // 3. Chained next swap kicked synchronously inside hwVblankTick() -> latchTick():
++    //    clearing latchCoarseWake BEFORE finishLatch() MUST preserve the newly-kicked swap's latchCoarseWake==true!
++    {
++        FakeLatchDisplay d;
++        d.hwVblankEpoch = 30000000ull;
++        d.vsyncPllAnchor = d.hwVblankEpoch;
++        d.nowAbs = d.hwVblankEpoch + usTo24MHz(2000);
++        d.submitFlip();
++        assert(d.latchCoarseWake);
++        const uint64_t coarseBefore = d.latchCoarseSleeps;
++        const bool done = d.hwVblankTick(d.flipTargetVblank, usTo24MHz(20), /*chainNextFlip=*/true);
++        assert(done);
++        assert(d.latchCoarseOvershoots == 0);
++        assert(d.vsyncPllAnchor != 0);
++        // New chained swap immediately used Stage 1 coarse sleep AND kept latchCoarseWake==true!
++        assert(d.latchRequest && d.timerArmed && d.latchCoarseWake);
++        assert(d.latchCoarseSleeps == coarseBefore + 1);
++    }
++
++    // 4. Without HW VBlank, a genuine late coarse latchTimer firing STILL classifies as CoarseOvershoot!
++    {
++        FakeLatchDisplay d;
++        d.hwVblankEpoch = 40000000ull;
++        d.vsyncPllAnchor = d.hwVblankEpoch;
++        d.nowAbs = d.hwVblankEpoch + usTo24MHz(2000);
++        d.submitFlip();
++        assert(d.latchCoarseWake);
++        const bool done = d.fireLatchTimer(usTo24MHz(900));
++        assert(done);
++        assert(d.latchCoarseOvershoots == 1);
++        assert(d.vsyncPllAnchor == 0);
++        assert(!d.latchCoarseWake);
++    }
++}
++
+ void testCleanResets()
+ {
+     auto setupInFlightCoarse = []() {
+@@ -628,7 +753,8 @@ int main()
+     testSteadyStateAndOvershootSelfHeal();
+     testLateTimeoutHandling();
+     testKillSwitchesAndABReduction();
++    testHwVblankNoCoarseOvershoot();
+     testCleanResets();
+-    std::puts("PASS test_latch_2stage: Stage 1 bounds (60/120/240Hz, 24MHz/1GHz, overflow-safe), Stage 2 handoff (<=450us, stale >16f, initial=false, pollAbs=0), 100-frame steady-state + 1-frame coarse overshoot self-heal, 50ms late guard, gop-latch-2stage=0/gop-vsync-pll=0 kill-switches (>=8x IRQ drop), clean resets (directToBoot/stopVsync/cancelSwapsAfterTimeout/stop)");
++    std::puts("PASS test_latch_2stage: Stage 1 bounds (60/120/240Hz, 24MHz/1GHz, overflow-safe), Stage 2 handoff (<=450us, stale >16f, initial=false, pollAbs=0), 100-frame steady-state + 1-frame coarse overshoot self-heal, hwVblankTick no-false-CoarseOvershoot + chained flip, 50ms late guard, gop-latch-2stage=0/gop-vsync-pll=0 kill-switches (>=8x IRQ drop), clean resets (directToBoot/stopVsync/cancelSwapsAfterTimeout/stop)");
+     return 0;
+ }

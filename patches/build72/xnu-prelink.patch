@@ -1,0 +1,94 @@
+diff --git a/fileset_layout.py b/fileset_layout.py
+index 0c5a57d..e130e14 100644
+--- a/fileset_layout.py
++++ b/fileset_layout.py
+@@ -181,7 +181,14 @@ class Layout:
+                 continue
+             if segment['size']:
+                 raise ValueError(f'Unclassified native segment {segment["name"]}')
+-            address = self.end('__DATA') if segment['name'] == '__PRELINK_DATA' else self.end('__KLD')
++            if segment['name'] == '__PRELINK_DATA':
++                # When native __DATA is deferred to __NATIVE_DATA outside root __DATA,
++                # XNU's arm_vm_init() still computes segSizePRELINKDATA from root __DATA
++                # starting at segPRELINKDATAB and asserts segPRELINKDATAB lies within
++                # root __DATA; point it at root __DATA's base so all kext RW data is mapped.
++                address = self.roots['__DATA']['va'] if data_deferred else self.end('__DATA')
++            else:
++                address = self.end('__KLD')
+             self.reserve(segment['name'], address)
+         self.size = self.cursor
+         self.validate()
+diff --git a/fixtures/fileset-24A446-symbols.json b/fixtures/fileset-24A446-symbols.json
+index bcc5ee9..6383669 100644
+--- a/fixtures/fileset-24A446-symbols.json
++++ b/fixtures/fileset-24A446-symbols.json
+@@ -809,6 +809,13 @@
+       "native_symbol": "_OSSynchronizeIO",
+       "evidence": "bti c; dsb sy; ret, next to ml_get_interrupts_enabled as in machine_routines.c: OSSynchronizeIO is __builtin_arm_dsb(DSB_SY). No symbol in the original image; IOSurface, IOGPUFamily, IOAVFamily and IOCryptoAcceleratorFamily call it."
+     },
++    {
++      "original": "0xfffffe000aec5fac",
++      "original_size": 52,
++      "original_sha256": "392c95f5d1bfc12d57b6fbd680d3630e803ff30d70dcc69e9ea12f0be46fb53b",
++      "native_symbol": "_ml_at_interrupt_context",
++      "evidence": "bti c; mrs x8, DAIF; mvn w8, w8; tst x8, #0x1c0; b.ne return 0; mrs x8, TPIDR_EL1; ldr x8, [x8, #0x1b8] (CpuDatap); ldr x8, [x8, #0xd0] (interrupt_active); cmp x8, #0; cset w0, ne; ret. Exact LTO-inlined form of osfmk/arm64/machine_routines.c ml_at_interrupt_context(); called by AppleUSBXHCI and IOPCIFamily."
++    },
+     {
+       "original": "0xfffffe000b4f8734",
+       "original_size": 660,
+diff --git a/fixtures/fileset-24A446-opd2515-symbols.json b/fixtures/fileset-24A446-opd2515-symbols.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
+--- /dev/null
++++ b/fixtures/fileset-24A446-opd2515-symbols.json
+@@ -0,0 +1,50 @@
++{
++  "inputs": {
++    "kernelcache_sha256": "38e6d9fa5f789b8228f4617ef4c6d2a3fd8ab564abdc9b62920f1db53fc1780a",
++    "entry": "com.apple.kernel"
++  },
++  "functions": [
++    {
++      "original": "0xfffffe000b4424c4",
++      "original_size": 16,
++      "original_sha256": "b113410a1cd6adc823c24b2b23af585cd9c7ccbcec8e9219693fa20f7c417cc8",
++      "native_symbol": "_IOLockAlloc",
++      "evidence": "Loads IOLockGroup (same adrp+ldr as adjacent _IOLockFree at 0xfffffe000b4424d4) and tail-calls _lck_mtx_alloc_init (0xfffffe000ad43134); sits immediately between _IOLockInitWithState (0xfffffe000b442490) and _IOLockFree (0xfffffe000b4424d4). Source: iokit/Kernel/IOLocks.cpp IOLockAlloc. Xcode 26.6 LTO inlined _lck_mtx_alloc_init into the reference _IOLockAlloc, dropping reference-shape/reference-order."
++    },
++    {
++      "original": "0xfffffe000b4bb63c",
++      "original_size": 12,
++      "original_sha256": "6240b6a6309c0e043e5ba016cc8eb9ee21d5247fabbea77e52c9cae3e90b0e38",
++      "native_symbol": "__ZN18IOMemoryDescriptor8getFlagsEv",
++      "evidence": "Exact 12-byte instruction match (bti c; ldr w0, [x0, #0x20]; ret) with native __ZN18IOMemoryDescriptor8getFlagsEv (IOMemoryDescriptor.cpp:2667, immediately preceding IOMemoryDescriptor::copySharingContext at 0xfffffe000b4bb648). Called by com.apple.iokit.IOUSBHostFamily."
++    },
++    {
++      "original": "0xfffffe000ae00dd0",
++      "original_size": 240,
++      "original_sha256": "48d073c582044723be954b3f6661f8589c16ef1b99905be203240438d9855ce9",
++      "native_symbol": "_kmem_free",
++      "evidence": "Sits immediately between _kmem_free_guard (0xfffffe000ae00c20) and _copyinmap (0xfffffe000ae00ec0) in osfmk/vm/vm_kern.c; checks size!=0, locks map (lck_rw_lock_x_contended at 0xfffffe000ad47474), rounds to 16K page bounds, and tail-calls _vm_map_remove_and_iunlock (0xfffffe000ae0ecbc) with VM_MAP_REMOVE_KUNWIRE=1. Exact kmem_free/kmem_free_external KPI called by com.apple.driver.FairPlayIOKit."
++    },
++    {
++      "original": "0xfffffe000b42b4d4",
++      "original_size": 108,
++      "original_sha256": "0817c25e0f0a914125faf000254153e9387e5a20ad17f575df37efab25de9616",
++      "native_symbol": "_SHA256_Init",
++      "evidence": "Sits immediately between _register_crypto_functions (0xfffffe000b42b4a0) and _SHA256_Update (0xfffffe000b42b540) in libkern/crypto/corecrypto_sha2.c; loads g_crypto_funcs->ccsha256_fn (+0x30), verifies di->state_size + di->block_size <= sizeof(SHA256_CTX) (panic line 45), and tail-calls g_crypto_funcs->ccdigest_init_fn (PAC 0x73d8). Shape changed by 0041-opd2515-arm64-hw-sha256.patch; called symmetrically with _SHA256_Update/_SHA256_Final by apfs, sandbox, and IOAccessoryManager."
++    },
++    {
++      "original": "0xfffffe000b42b540",
++      "original_size": 36,
++      "original_sha256": "f330c83844b55e0ff903eda2eb07fc3a019b8034fc5fff98c86b58635e3a36d2",
++      "native_symbol": "_SHA256_Update",
++      "evidence": "Sits immediately between _SHA256_Init (0xfffffe000b42b4d4) and _SHA256_Final (0xfffffe000b42b564) in libkern/crypto/corecrypto_sha2.c; moves (ctx, data) into (x1, x3), loads g_crypto_funcs->ccsha256_fn (+0x30) into x0, and tail-calls g_crypto_funcs->ccdigest_update_fn (+0x8, PAC 0xa0d8). Shape changed by 0041-opd2515-arm64-hw-sha256.patch."
++    },
++    {
++      "original": "0xfffffe000b42b564",
++      "original_size": 40,
++      "original_sha256": "9c7f66630b8096c36be1b3b157d9f3d3b86ef2e2c75037eb6351f4ccd16f3b1f",
++      "native_symbol": "_SHA256_Final",
++      "evidence": "Sits immediately between _SHA256_Update (0xfffffe000b42b540) and _SHA384_Init (0xfffffe000b42b58c) in libkern/crypto/corecrypto_sha2.c; moves digest into x2, loads g_crypto_funcs->ccsha256_fn (+0x30) into x0, and tail-calls di->final (+0x38, PAC 0x1bda). Shape changed by 0041-opd2515-arm64-hw-sha256.patch."
++    }
++  ]
++}

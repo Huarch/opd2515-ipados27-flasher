@@ -1,0 +1,46 @@
+diff --git a/Frontend.cpp b/Frontend.cpp
+index 0dfdc25..5f69a88 100644
+--- a/Frontend.cpp
++++ b/Frontend.cpp
+@@ -232,13 +232,17 @@ class Lower {
+             count = 3;
+         } else if (auto *c = dyn_cast<CallInst>(&i)) {
+             auto *f = c->getCalledFunction();
++            auto is_air_fma_or_mad = [](StringRef n) {
++                return n == "air.fma.v2f32" || n == "air.fast_fma.v2f32" ||
++                       n.starts_with("air.mad.") || n.starts_with("air.fast_mad.");
++            };
+             if (f && f->getName() == "air.fast_saturate.f32" && c->arg_size() == 1 &&
+                 c->getType()->isFloatTy() && c->getArgOperand(0)->getType()->isFloatTy() &&
+                 c->hasNoNaNs() && c->hasNoInfs() && c->hasNoSignedZeros()) {
+                 op = AIR_FSAT;
+                 count = 1;
+             } else {
+-                if (!f || f->getName() != "air.fma.v2f32" || c->arg_size() != 3 ||
++                if (!f || !is_air_fma_or_mad(f->getName()) || c->arg_size() != 3 ||
+                     !c->getType()->isVectorTy() ||
+                     cast<FixedVectorType>(c->getType())->getNumElements() != 2 ||
+                     !cast<FixedVectorType>(c->getType())->getElementType()->isFloatTy())
+@@ -588,7 +592,10 @@ static void oracle(Module &m, Function *f, StringRef path) {
+     for (Instruction &i : instructions(f))
+         if (auto *c = dyn_cast<CallInst>(&i)) {
+             auto *callee = c->getCalledFunction();
+-            if (!callee || callee->getName() != "air.fma.v2f32")
++            if (!callee ||
++                (callee->getName() != "air.fma.v2f32" &&
++                 !callee->getName().starts_with("air.mad.") &&
++                 !callee->getName().starts_with("air.fast_mad.")))
+                 fail("oracle unknown call");
+             c->setCalledFunction(
+                 Intrinsic::getOrInsertDeclaration(&m, Intrinsic::fma, {c->getType()}));
+@@ -636,7 +643,9 @@ static void resource_oracle(Module &m, Function *f, const std::vector<Input> &sc
+         if (auto *c = dyn_cast<CallInst>(&i)) calls.push_back(c);
+     for (CallInst *c : calls) {
+         auto *callee = c->getCalledFunction();
+-        if (callee && callee->getName() == "air.fma.v2f32") {
++        if (callee && (callee->getName() == "air.fma.v2f32" ||
++                       callee->getName().starts_with("air.mad.") ||
++                       callee->getName().starts_with("air.fast_mad."))) {
+             c->setCalledFunction(Intrinsic::getOrInsertDeclaration(&m, Intrinsic::fma, {c->getType()}));
+         } else if (callee && callee->getName() == "air.fast_saturate.f32" && c->arg_size() == 1 &&
+             c->getType()->isFloatTy() && c->hasNoNaNs() && c->hasNoInfs() && c->hasNoSignedZeros()) {
