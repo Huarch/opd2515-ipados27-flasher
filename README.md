@@ -38,12 +38,12 @@
 - **修复第三方 App 渲染错误与黑屏白块**：定位并根治 Metal-on-Vulkan / Turnip 渲染伪影（消除新装第三方应用标题栏散落黑点/小方块）、多任务卡片列表黑色背景（`w30r`/`b3a8` XR10 帧缓冲分配失败）、右滑侧栏地图组件黑屏与桌面小组件变白问题。
 - **CoreImage `CI_ENABLE_MPS=0`（69.3× 提速）与 `nmb-cache-publish` 指数退避**：在 iPadOS 侧默认关闭无 ANE 模拟的 MPS CoreImage 路径（`CIBoxBlur r=25` 实机 **`578 ms → 8.3 ms`，提速 69.3×**），并将 `AdrenoMetal` 缓存发布轮询改为指数退避（`250 ms → 10 s`），空闲时减少 40× 无效目录扫描。
 - **iPadOS 27 `IOMFB` 完整帧同步链路 & 电源键 OLED 真息屏/零闪白唤醒**：针对 `24A446` 内核提取并验证全部 9 个 PAC vtable 槽位，补齐 `FrameInfo` / `SwapInfo` / `RelbufInfo` 回调、120 帧 PLL 锚点与 SMMU CB3 预映射；电源键直发 BOE XN254 面板真 `SLEEP IN` / `WAKE OUT` 指令并由 `CoreBrightness` 接管首帧点亮，配合 **2.0 ms** ALS 首采样唤醒，彻底消除亮屏闪白。
-- **还原 BOE XN254 OLED 通透质感、ProMotion 动态刷新率（VRR + Film30）、真原彩、DPU SMMU 瞬态恢复与 ESD 守护**：切回干净的 8-bit BGRA sRGB 管线并按实测面板亮度点重标定 30%–80% 亮度曲线，消除背光 DMA 最高 `6.25 ms` 忙等；**Build #55–#68 新增硬件 VBlank IRQ（`dpu-hw-vblank=1`）、动态 UI ProMotion VRR + 24/30 fps 影视节拍（`dpu-vrr=1 film=1`）、ALS 真原彩与 `OPDControl` 实时调节（`0063`）**、恢复 `gpu deadline` 锁存兜底（`taken > 0`、`latch ov=0`），并合入 `GuangYiDing#410` DPU SMMU `SCTLR.HUPCF` 瞬态故障自愈（保持 `dir=100%, cpu=0` 直扫）与 `GuangYiDing#422` BOE XN254 `0x0a` ESD 面板守护（默认关闭可热切换）；8.85" 原生 `1680×2520 @ 2x`（`0.1484 mm/pt`，95.3% 对齐实机 iPad mini 点距）保持 1:1 像素锐利。
-- **汇顶 GT9966 19 MHz 实跑 17.1 MHz SPI + 反极性死区 ~170 ms 自愈 + OLED 拍频共模抑制、大键盘与圆角适配**：自动握手验证高主频 SPI 速率（`17.1 MHz`，单帧读时 ~`1.7 ms`），触控线程提升至实时调度、切换 DMA 前 `spiT0` 真实时间戳，空闲时平滑切入与硬件锁相的低功耗空闲触控 PLL（`tear=0`）；**Build #51.3–#51.5 新增反极性基线自愈算法与 HBP Rank-1 OLED 拍频共模抑制（CMR）**，彻底消除开机/亮屏时握持屏幕边缘导致的永久触控死区（如回车键区）、`fast=0` 锁死与屏幕显示拍频干扰，松手 ~170 ms 内自动恢复；同时优化 1-Euro 滤波延迟（`smoothLevel=1`）、按 8.8 寸屏调大原生 iPad 键盘比例、修复底部上滑手势与 Dock 触控，并修正顶部左右状态栏被屏幕圆角裁切的问题。
+- **还原 BOE XN254 OLED 通透质感、ProMotion 动态刷新率（VRR + 非 `VtHost` 30fps 影视节拍）、零轮询硬件 VBlank、真原彩、DPU SMMU 瞬态恢复与 ESD 守护**：切回干净的 8-bit BGRA sRGB 管线并按实测面板亮度点重标定 30%–80% 亮度曲线，消除背光 DMA 最高 `6.25 ms` 忙等；**Build #55–#73 新增硬件 VBlank IRQ（`dpu-hw-vblank=1`，Build #73 将 `latchTimer` 升级为 25 ms 单次安全兜底并由 `hwVblankTick` 立即取消，消除 ~750–840/s 轮询唤醒）、完整发布 `IOMFBDisplayRefresh` `[1/120s, 1/24s]` 动态刷新率区间与非 `VtHost` 稳态 30 fps（如 Telegram 贴纸/GIF）120→60 Hz 降频（`dpu-vrr=1`）、微提交 `gpu_deadline` 延迟收敛、ALS 真原彩与 `OPDControl` 实时调节（`0063`）**、恢复 `gpu deadline` 锁存兜底（`taken > 0`、`latch ov=0`），并合入 `GuangYiDing#410` DPU SMMU `SCTLR.HUPCF` 瞬态故障自愈（保持 `dir=100%, cpu=0` 直扫）与 `GuangYiDing#422` BOE XN254 `0x0a` ESD 面板守护（默认关闭可热切换）；8.85" 原生 `1680×2520 @ 2x`（`0.1484 mm/pt`，95.3% 对齐实机 iPad mini 点距）保持 1:1 像素锐利。
+- **汇顶 GT9966 19 MHz 实跑 17.1 MHz SPI + 反极性死区 ~170 ms 自愈 + 亮屏 10 s ~20.3 Hz 超低功耗档与 OLED 拍频共模抑制**：自动握手验证高主频 SPI 速率（`17.1 MHz`，单帧读时 ~`1.7 ms`），触控线程提升至实时调度、切换 DMA 前 `spiT0` 真实时间戳，空闲时平滑切入与硬件锁相的低功耗空闲触控 PLL（`tear=0`，**Build #73 新增亮屏静置 10 s `kPollIdleUltra` ~`20.3 Hz` 轮询档位与弱 `approachingTouch` 双帧 OLED 噪声过滤**）；**Build #51.3–#51.5 新增反极性基线自愈算法与 HBP Rank-1 OLED 拍频共模抑制（CMR）**，彻底消除开机/亮屏时握持屏幕边缘导致的永久触控死区（如回车键区）、`fast=0` 锁死与屏幕显示拍频干扰，松手 ~170 ms 内自动恢复；同时优化 1-Euro 滤波延迟（`smoothLevel=1`）、按 8.8 寸屏调大原生 iPad 键盘比例、修复底部上滑手势与 Dock 触控，并修正顶部左右状态栏被屏幕圆角裁切的问题。
 
-### 2. GPU 流水线、内核验签、系统守护进程排障、温控平衡与亮屏 IFPC
-- **解除单环 Adreno 829 `waitUntilScheduled` 同步死等、66 补丁 Mesa Turnip、`metal2vulkan`（`0105`–`0115`）、Depth/Stencil 零 DRAM `m2v-memoryless` 与 160 写 `SurfaceGenTable`**：针对单 FIFO 环 Adreno 829 移除冗余整帧 GPU 阻塞等待（`IOSurface` 调度延迟降 **7.8×**、`0.61 ms/帧`）；**Build #64–#72 升级 66 份 Mesa Turnip 补丁 + Method 21 Flex 提交 + `0105` GLVM OpenGL ES AIR 与 `TextureSwizzleWithWrites` 修复（彻底根治 `agx-gles=1` 相机/微信/抖音闪退）、`0109` 渲染阶段 threadgroup barrier/fence、`0110`+`NativeMetalTexture.rs` 精确 Depth/Stencil 零 DRAM GMEM `m2v-memoryless`（保留 Color `RenderBox`/`SpringBoard` 可编程混合零报错）、`0111` AIR SCCP 快速路径、`0112`–`0115` 预编译 Metal 1.x / AIR 1.6 / MTLB 2.1–2.2 兼容栈（无 `MDSZ` 容器、LLVM 3.7/4.0 前旧版 bitcode 元数据与类型指针、内联 `constexpr sampler` 字面量，TikTok 全量 49 份 `.metallib` / 469 个着色器 100% 编译通过）+ 渲染/瓦片管线与采样器 `label` 属性透传修复（消除异步管线编译 `strlen(NULL)` 崩溃）、`MTLAssetUpgraderD` `targetDeviceArchitecture` 修复（0 崩溃），以及 AGX `SurfaceGenTable` 160 写解耦与多键别名晋升（`unsc=0, bad=0, cap=0, peer ovf=0, man bad=0`）**。
-- **Build #67–#69 全栈系统效率与能效跃升（实机静置 `1.17%` CPU / `36.4°C` / 0 崩溃）**：在 iPadOS 27 `PE_builtin_boot_args[]` 中无额外 `unixnu.toml` 字节开销地默认启用 4 项安全内核优化——`sched-daemon-ecore=1`（后台守护进程分流至能效核）、`dpu-hw-vblank=1`、`ufs-qd=31`（UFS 4.0 31 槽并发）、以及 **`bt_irq=3`（`GuangYiDing#412` 蓝牙 QUP2 SE6 硬件 UART 中断唤醒，静置 BT 唤醒从 `366.7/s` 暴降至 `9.9/s`，降幅 `-97.3%`）**；同步合入 `GuangYiDing#471` 内部 UFS 根挂载（移除 `/` 与 `AppCryptex` 的 `MNT_REMOVABLE` 虚拟盘标记，消除 `tccd` 空转）与 `VtHost` HEIF 瓦片探测静默（`unk=0`）。
+### 2. GPU 流水线、内核验签、系统守护进程排障、温控平衡与自主硬件 IFPC
+- **解除单环 Adreno 829 `waitUntilScheduled` 同步死等、67 补丁 Mesa Turnip、`metal2vulkan`（`0105`–`0115`）、GMU 300 µs 自主硬件 IFPC 与 160 写 `SurfaceGenTable`**：针对单 FIFO 环 Adreno 829 移除冗余整帧 GPU 阻塞等待（`IOSurface` 调度延迟降 **7.8×**、`0.61 ms/帧`）；**Build #64–#73 升级 67 份 Mesa Turnip 补丁（新增 `turnip-b73-bo-ttl-autotune-lock-ro-ir3-cache.patch`：10 s / 64 MiB BO 缓存、80 µs/3 s `tu_autotune` 快速锁定与跨进程只读 `ir3` 着色器缓存回退）+ GMU 300 µs 自主硬件 IFPC（`gpu-ifpc-hw=1` 默认开启，提交环不再强拉 `OOB_GPU_SET`）+ `IOSurfaceID` 映射前 O(log N) 快速命中与只读 VM 区域单遍 `mBoImport` + Method 21 Flex 提交 + `0105` GLVM OpenGL ES AIR 与 `TextureSwizzleWithWrites` 修复（彻底根治 `agx-gles=1` 相机/微信/抖音闪退）、`0109` 渲染阶段 threadgroup barrier/fence、`0110`+`NativeMetalTexture.rs` 精确 Depth/Stencil 零 DRAM GMEM `m2v-memoryless`（保留 Color `RenderBox`/`SpringBoard` 可编程混合零报错）、`0111` AIR SCCP 快速路径、`0112`–`0115` 预编译 Metal 1.x / AIR 1.6 / MTLB 2.1–2.2 兼容栈（TikTok 全量 49 份 `.metallib` / 469 个着色器 100% 编译通过）+ 渲染/瓦片管线与采样器 `label` 属性透传修复、`MTLAssetUpgraderD` `targetDeviceArchitecture` 修复（0 崩溃），以及 AGX `SurfaceGenTable` 160 写解耦与多键别名晋升（`unsc=0, bad=0, cap=0, peer ovf=0, man bad=0`）**。
+- **Build #67–#73 全栈系统效率、温控包络与守护进程收敛**：在 iPadOS 27 `PE_builtin_boot_args[]` 中无额外 `unixnu.toml` 字节开销地默认内置 `sched-daemon-ecore=2`（将自适应守护进程、`PacketTunnel` VPN 扩展及后台线程桶分流至 6 颗能效核）、`dpu-hw-vblank=1`、`ufs-qd=31`（UFS 4.0 31 槽并发）、**`bt_irq=3`（`GuangYiDing#412` 蓝牙 QUP2 SE6 硬件 UART 中断唤醒，静置 BT 唤醒从 `366.7/s` 降至 `9.9/s`，`-97.3%`）** 以及 4 项图形/数据保护固定参数（将 `appstore` `unixnu.toml` 启动参数从 `1018 B` 精简至 **`914 B`**）；**Build #73 同步补齐 `board.toml` ADT 内存上限属性（`kern.max_task_pmem=5120`，修复 `os_proc_available_memory()` 2 PB 溢出导致的进程缓存膨胀）、收敛无 ANE / Spotlight 25 项后台守护进程与 `biomed`/`searchd` 周期唤醒事件、加入 `SYS_THERM3`/`WLAN` 板级热点 NTC 融合与亮屏快充温控降档、消除空闲 `awdl` 1000 Hz 轮询并合入 Wi-Fi 32 包批量发送，同时将 `.csstore` 重建标记升级为单次持久化 `ls-store-rebuilt-b73`**；同步保留 `GuangYiDing#471` 内部 UFS 根挂载（`MNT_REMOVABLE=0`）。
 - **根治 `SpringBoard` 卡顿、自动息屏失效、`dasd` 风暴与小组件闪退**：通过 `CommCenter-noncellular` 消除 `SpringBoard` 每秒 1 Hz `CTServerConnection` 主线程卡顿与反复重置背光空闲计时器的问题（原生自动锁屏恢复正常）；恢复 `contextstored` 彻底消除 `dasd` 18.3% CPU 的 CoreDuet 轮询风暴；恢复 `siriactionsd` 修复桌面/控制中心 `WidgetKit` `SIGTRAP` 闪退；停用无 Apple SEP 环境的 `prngseedd` 死循环。
 - **内核 ARMv8 硬件 SHA-256 + 32 路分片锁 + Jetsam 死区保护**：在内核 `corecrypto_sha2` 接入叶安全 ARMv8 硬件 SHA-256 指令（`384` 条硬件指令，稳态 `830–1,000 MiB/s`），同时为 APFS/Sandbox 解锁硬件验签；将 `cs_native4k_lazy_lock` 拆分为 32 路分片锁，锁等待耗时降低 **56.5%**（`0.47 us/块`）；补齐内核 `Jetsam` 死区下限（为 `mediaplaybackd`、`airplayd`、`SBRendererService`、`assetsd` 及 `25–64 MiB` 区间 `MEMLIMIT_INACTIVE_FATAL` 守护进程抬升安全内存下限），防止 Metal/Turnip 与媒体后台服务被误杀。
 - **Build #51.3–#51.4 极致流畅引擎 & YouTube AV1 硬解无跳播修复（同步上游 + 桌面壁纸修复 + 消除 3.4× GPU 195 MHz 降频陷阱）**：
@@ -61,8 +61,8 @@
 - **原生 App Store、Apple ID 登录、FairPlay `0xbb8` 与无损音乐栈**：集成纯源码 `AppleAuthStore`（Anisette / NAC / SAP / FairPlay 兼容与 `0056` 内核支持）、`AppleKeyStoreState` 密钥袋扩展与 `SoftwareAES` `0xbb8` 选择子修复（消除 `FairPlayCryptoUtilities.cpp:233 status == -22` 内核断言报错，支持原生 App Store 下载安装及无损音乐桥接）。
 - **GPS / 地图定位**：打通 `locationd` 与 Wi-Fi 定位链路，修复系统地图无法定位的问题。
 
-### 4. 音频（立体声扬声器 & 麦克风）
-- **扬声器 + 麦克风全链路可用、默认「温暖人声」EQ 与 ADSP AudioPD 自愈**：接入高通 ADSP / AudioReach 与 CoreAudio `IOAudio2Device`，实现清晰洪亮的立体声外放以及内置麦克风拾音/录音/FaceTime 通话；**Build #60–#67 新增实机调校的「温暖人声」默认扬声器 EQ 与响应音量曲线（`0062` 内核 sysctl 实时 1 键切换，支持 `audio-eq=stock` 还原）**、修复双扬声器立体声位宽与背景音乐独占打断，并合入 **`GuangYiDing#480` ADSP AudioPD 失效 `mapHandle` 自动清理与 `WRITE_DONE`/`READ_DONE` 异常自愈机制**（`errs=0`）。
+### 4. 音频（立体声扬声器 & 麦克风）与视频硬解低功耗
+- **扬声器 + 麦克风按需休眠、默认「温暖人声」EQ、ADSP AudioPD 自愈与 `VtHost` 多流省电**：接入高通 ADSP / AudioReach 与 CoreAudio `IOAudio2Device`，实现清晰洪亮的立体声外放以及内置麦克风拾音/录音/FaceTime 通话；**Build #60–#67 新增实机调校的「温暖人声」默认扬声器 EQ 与响应音量曲线（`0062` 内核 sysctl 实时 1 键切换，支持 `audio-eq=stock` 还原）**、修复双扬声器立体声位宽与背景音乐独占打断，并合入 **`GuangYiDing#480` ADSP AudioPD 失效 `mapHandle` 自动清理与 `WRITE_DONE`/`READ_DONE` 异常自愈机制**（`errs=0`）；**Build #73 新增静音 `AVAudioSession` 门控、双 TFA9866 功放与 AudioReach 1.5 s 空闲休眠（`0 Hz` 空闲泵线程）、WCD9378/SoundWire 麦克风按需启停，以及 Iris4 `<=1080p60` `LOW_SVS` Corner-0 唤醒、RPMh `MM1` 总线释放提交、子 1080p 码流缓冲 13.5× 缩减（`54 → 4 MiB`）与 `VtHost` 16 并发会话 / 贴纸快速分流 / 同格式循环缓冲池复用**。
 
 ### 5. 前后双摄、单遍 4 线程 30 fps 内核 ISP、低功耗温控、硬件对焦与 50 Hz 防频闪 AE
 - **前后置双摄（SC1320CS 后摄 + SC820CS 前摄）与单遍 4 条带 SWAR-CCM 内核 ISP**：将内核 RAW10→NV12 去马赛克与锐化融合为单遍 1 屏障 4 条带并行 SWAR-CCM 管线（较单线程加速 **6.2×**），配合 **Build #51.6 虚拟 UVC 30 fps 步调修复**（30 fps 档移除冗余前向休眠，稳定实测 **`29.9 FPS`**），解决相机方向校准、长时间预览黑屏、原生相机闪退与切换前置无响应，支持 FaceTime 前后摄流畅视频通话。
@@ -76,24 +76,24 @@
 
 ---
 
-## 从源码复现 Build #72 优化内核 / Build #72 Pure-Source Patchset
+## 从源码复现 Build #73 优化内核 / Build #73 Pure-Source Patchset
 
-本仓库现已完整导出经过实机验证（静置 **`1.17%` CPU / `36.4°C` / `0` 崩溃**，实测 TikTok 播放/登录、Telegram 未签名 `.ipa` 直装启动全通）的 **Build #72（`b72`）纯文本源码补丁集**（[`patches/build72/`](./patches/build72/)，共 **10 份** UTF-8 unified diff，**0 二进制补丁块、0 Apple/OPPO 闭源资产**；旧版 Build #70、Build #69、Build #51.7、Build #51.3 与 Build #50 补丁集同步归档于 [`patches/build70/`](./patches/build70/)、[`patches/build69/`](./patches/build69/)、[`patches/build51_7/`](./patches/build51_7/)、[`patches/build51_3/`](./patches/build51_3/) 与 [`patches/build50/`](./patches/build50/)）以及零依赖补丁验证/拉取/原子应用脚本 [`apply_build50_patches.py`](./skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py)（默认指向 `patches/build72/manifest.json`）。只要你自备官方 Apple iPadOS 27.0.1（`24A446`）IPSW 与自己已 Root 的 OPD2515 平板固件，即可在本地 Apple Silicon Mac 上 100% 复现上述全部 Build #72 底层优化：
+本仓库现已完整导出通过 4 道预检门禁（4K 签名与 `owner-trust.bundle` 100% 对齐、`atomic_upgrade_p17.py` 4/4 预检、83 项 ASan/UBSan 主机测试与零二进制/隐私审计）的 **Build #73（`b73`）纯文本源码补丁集**（[`patches/build73/`](./patches/build73/)，共 **10 份** UTF-8 unified diff，**0 二进制补丁块、0 Apple/OPPO 闭源资产**；旧版 Build #72、Build #70、Build #69、Build #51.7、Build #51.3 与 Build #50 补丁集同步归档于 [`patches/build72/`](./patches/build72/)、[`patches/build70/`](./patches/build70/)、[`patches/build69/`](./patches/build69/)、[`patches/build51_7/`](./patches/build51_7/)、[`patches/build51_3/`](./patches/build51_3/) 与 [`patches/build50/`](./patches/build50/)）以及零依赖补丁验证/拉取/原子应用脚本 [`apply_build50_patches.py`](./skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py)（默认指向 `patches/build73/manifest.json`）。只要你自备官方 Apple iPadOS 27.0.1（`24A446`）IPSW 与自己已 Root 的 OPD2515 平板固件，即可在本地 Apple Silicon Mac 上 100% 复现上述全部 Build #73 底层优化：
 
 ```bash
-# 1. 离线校验 patches/build72/ 下 10 份补丁的 SHA-256、UTF-8 与零二进制完整性
+# 1. 离线校验 patches/build73/ 下 10 份补丁的 SHA-256、UTF-8 与零二进制完整性
 python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py --verify-only --json
 
 # 2. 对已有上游锁定工作区执行只读预检（核对全部 10 个精确基线 commit + 组合 git apply --check）
 python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py \
-  --workspace ./opd2515-build72 --dry-run --json
+  --workspace ./opd2515-build73 --dry-run --json
 
-# 3. 全新目录一键克隆全部锁定上游仓库 + 子模块，并原子化通过预检后打上全部 Build #72 补丁
+# 3. 全新目录一键克隆全部锁定上游仓库 + 子模块，并原子化通过预检后打上全部 Build #73 补丁
 python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py \
-  --workspace ./opd2515-build72 --clone --apply --json
+  --workspace ./opd2515-build73 --clone --apply --json
 ```
 
-完整 6 步本地编译、4K 签名、打包与 `gpuprobe=215` / `usbcon` 避坑指南，请阅读 **[BUILD_FROM_SOURCE.md](./skills/opd2515-ipados27-flasher/references/BUILD_FROM_SOURCE.md)**，补丁清单与上游许可证见 **[patches/build72/manifest.json](./patches/build72/manifest.json)** 与 **[patches/build72/LICENSE.md](./patches/build72/LICENSE.md)**（如需旧版，可附加 `--manifest patches/build70/manifest.json`、`--manifest patches/build69/manifest.json`、`--manifest patches/build51_7/manifest.json`、`--manifest patches/build51_3/manifest.json` 或 `--manifest patches/build50/manifest.json`）。
+完整 6 步本地编译、4K 签名、打包与 `gpuprobe=215` / `usbcon` 避坑指南，请阅读 **[BUILD_FROM_SOURCE.md](./skills/opd2515-ipados27-flasher/references/BUILD_FROM_SOURCE.md)**，补丁清单与上游许可证见 **[patches/build73/manifest.json](./patches/build73/manifest.json)** 与 **[patches/build73/LICENSE.md](./patches/build73/LICENSE.md)**（如需旧版，可附加 `--manifest patches/build72/manifest.json`、`--manifest patches/build70/manifest.json`、`--manifest patches/build69/manifest.json`、`--manifest patches/build51_7/manifest.json`、`--manifest patches/build51_3/manifest.json` 或 `--manifest patches/build50/manifest.json`）。
 
 ### 没有 Mac 的 Windows / Linux 云端构建装机方案（私有 GitHub Actions + 本地生成 14.67 GiB 根镜像）
 
@@ -164,11 +164,11 @@ python3 skills/opd2515-ipados27-flasher/scripts/apply_build50_patches.py \
 
 ## License, Copyright & Compliance / 许可协议、版权与合规声明
 
-- **License / 协议分离（[MITNC-1.0 — MIT + NO CLAUDE](LICENSE) 与上游补丁许可证 [patches/build72/LICENSE.md](./patches/build72/LICENSE.md)）**：
+- **License / 协议分离（[MITNC-1.0 — MIT + NO CLAUDE](LICENSE) 与上游补丁许可证 [patches/build73/LICENSE.md](./patches/build73/LICENSE.md)）**：
   - **本仓库原创刷机脚本、Agent Skill、单元测试与文档**（`skills/`、`tests/`、`README.md`）：采用 **[MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)](https://github.com/the-shop/mitnc)** 源码可用协议（Source-Available，非 OSI 开源协议）——对非排除方的个人、研究者与开发者授予 MIT 风格的自由使用、修改、分发与商用权限，同时明确排除 Anthropic, PBC 及其关联方与 Claude 相关抓取/训练/评估管道。
-  - **纯文本源码补丁集**（`patches/build72/*.patch` 及归档 `patches/build70/*.patch`、`patches/build69/*.patch`、`patches/build51_7/*.patch`、`patches/build51_3/*.patch`、`patches/build50/*.patch`）：作为对应上游开源仓库的衍生源码补丁，每份 `.patch` 严格保留各自上游的原始 SPDX 许可证（`BSD-2-Clause-Patent` / `MIT`，详见 [`patches/build72/LICENSE.md`](./patches/build72/LICENSE.md)），确保社区开发者可按上游条款干净合入与本地构建。
-- **Zero proprietary binaries / 零闭源二进制分发**：This repository contains **only** pure-text documentation, templates, Python 3 standard-library scripts, and pure UTF-8 unified source patches (`patches/build72/*.patch`, `0` binary hunks). It does **not** host, bundle, or link to Apple IPSW/OS images, prebuilt `boot.img`/`kernel.macho`/`.trustcache`/Data seeds, or OPPO/Qualcomm proprietary firmware.（同时因 `qcom_iris` 源码为 `GPL-2.0-only`，禁止公开再分发链接后的组合内核镜像，仅限个人本机构建使用。）
-- **Scope / 仓库范围**：本仓库发布的是 **Build #72 纯文本源码补丁集 + 刷机 Skill 与零依赖安全工具链**（用于从源码复现构建并安全完成备份、`p17` 双系统部署、5 秒原子升级与 1 分钟回滚）；装机所需的 `./local-ipados27-kit` 或 `./esp-update` 需由用户基于本仓库补丁集、官方 Apple IPSW、上述上游开源项目源码及本机提取的固件在本地自行构建。
+  - **纯文本源码补丁集**（`patches/build73/*.patch` 及归档 `patches/build72/*.patch`、`patches/build70/*.patch`、`patches/build69/*.patch`、`patches/build51_7/*.patch`、`patches/build51_3/*.patch`、`patches/build50/*.patch`）：作为对应上游开源仓库的衍生源码补丁，每份 `.patch` 严格保留各自上游的原始 SPDX 许可证（`BSD-2-Clause-Patent` / `MIT`，详见 [`patches/build73/LICENSE.md`](./patches/build73/LICENSE.md)），确保社区开发者可按上游条款干净合入与本地构建。
+- **Zero proprietary binaries / 零闭源二进制分发**：This repository contains **only** pure-text documentation, templates, Python 3 standard-library scripts, and pure UTF-8 unified source patches (`patches/build73/*.patch`, `0` binary hunks). It does **not** host, bundle, or link to Apple IPSW/OS images, prebuilt `boot.img`/`kernel.macho`/`.trustcache`/Data seeds, or OPPO/Qualcomm proprietary firmware.（同时因 `qcom_iris` 源码为 `GPL-2.0-only`，禁止公开再分发链接后的组合内核镜像，仅限个人本机构建使用。）
+- **Scope / 仓库范围**：本仓库发布的是 **Build #73 纯文本源码补丁集 + 刷机 Skill 与零依赖安全工具链**（用于从源码复现构建并安全完成备份、`p17` 双系统部署、5 秒原子升级与 1 分钟回滚）；装机所需的 `./local-ipados27-kit` 或 `./esp-update` 需由用户基于本仓库补丁集、官方 Apple IPSW、上述上游开源项目源码及本机提取的固件在本地自行构建。
 - **BYO-IPSW & local extraction / 自备 IPSW 与本机提取**：Users must source official Apple IPSW assets directly from Apple and extract hardware firmware exclusively from their own rooted OPD2515 device.
 - **Unique per-device identity / 每机独立硬件身份**：Every device receives a freshly generated, cryptographically random 64-byte `DRID v2` `IDENTITY.BIN` (`secrets.token_bytes`). Never reuse or share `IDENTITY.BIN` files across devices.
 
@@ -216,7 +216,7 @@ Copy `skills/opd2515-ipados27-flasher/` into your agent's skills directory:
 
 ## Five Workflows / 五大核心工作流
 
-All 10 scripts use Python 3 stdlib only (`0` third-party deps) and support `--dry-run`, `--json`, (for ADB scripts) `--serial <adb-serial>`, and strict exit codes (`0` OK, `1` runtime/ADB error, `2` usage/input error, `3` safety-gate refusal, `4` integrity verification failure). For building Build #72 from source before flashing, see [从源码复现 Build #72 优化内核](#从源码复现-build-72-优化内核--build-72-pure-source-patchset) and [BUILD_FROM_SOURCE.md](./skills/opd2515-ipados27-flasher/references/BUILD_FROM_SOURCE.md).
+All 10 scripts use Python 3 stdlib only (`0` third-party deps) and support `--dry-run`, `--json`, (for ADB scripts) `--serial <adb-serial>`, and strict exit codes (`0` OK, `1` runtime/ADB error, `2` usage/input error, `3` safety-gate refusal, `4` integrity verification failure). For building Build #73 from source before flashing, see [从源码复现 Build #73 优化内核](#从源码复现-build-73-优化内核--build-73-pure-source-patchset) and [BUILD_FROM_SOURCE.md](./skills/opd2515-ipados27-flasher/references/BUILD_FROM_SOURCE.md).
 
 ### 0. Local Asset Extraction & Kit Staging (0→1) / 本地资产提取与刷机包准备
 

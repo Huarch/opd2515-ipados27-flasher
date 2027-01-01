@@ -1,14 +1,14 @@
 ---
 name: opd2515-ipados27-flasher
 description: >-
-  Guides reproducing the Build #72 (and archived Build #70 / #69 / #51.7 / #51.3 / #50) pure-source patchset locally
+  Guides reproducing the Build #73 (and archived Build #72 / #70 / #69 / #51.7 / #51.3 / #50) pure-source patchset locally
   on Apple Silicon macOS (apply_build50_patches.py) OR Mac-less on Windows/Linux via private GitHub Actions
   (resources/private-personal-build.yml), cross-platform 1-command 24A446 SHNGROOT v2 building
   (extract_ipsw_ipados27.py --mode auto-shngroot), local zero-binary asset extraction (own-device Android firmware,
   DBRDISK1 Data seeds, Boot v0 ESP kits), safe lossless Android and iPadOS 27 untethered dual-boot installation,
   5-second atomic p17 kernel upgrades, 1-minute factory rollback, and boot troubleshooting on OPPO Pad Mini
-  (OPD2515 / OP6548L1). Use when the user asks to build from source (with or without a Mac), apply Build #72 / #70 /
-  #69 / #51.7 / #51.3 / #50 patches, extract firmware or IPSW assets, preflight, back up, create p17 unixnu_esp,
+  (OPD2515 / OP6548L1). Use when the user asks to build from source (with or without a Mac), apply Build #73 / #72 /
+  #70 / #69 / #51.7 / #51.3 / #50 patches, extract firmware or IPSW assets, preflight, back up, create p17 unixnu_esp,
   flash or upgrade iPadOS 27 kernels, roll back dual-boot, or diagnose GBL/SuperFb/UniXNU boot issues on OPD2515.
 ---
 
@@ -30,9 +30,9 @@ All scripts accept `--dry-run`, `--json`, and (for ADB scripts) `--serial <adb-s
 
 ---
 
-## Workflow 0 (Optional — Build #72 From Source)
+## Workflow 0 (Optional — Build #73 From Source)
 
-Reproduce **Build #72 (`b72`)** locally on an Apple Silicon Mac from the 10 pure-text upstream patches under `patches/build72/` (`0` Apple/OPPO binaries in repo; legacy Build #70, Build #69, Build #51.7, Build #51.3 & Build #50 remain archived at `patches/build70/`, `patches/build69/`, `patches/build51_7/`, `patches/build51_3/` & `patches/build50/`; see [references/BUILD_FROM_SOURCE.md](./references/BUILD_FROM_SOURCE.md) for the full 6-step local build, 4K signing, and `gpuprobe=215` / `usbcon` checklist):
+Reproduce **Build #73 (`b73`)** locally on an Apple Silicon Mac from the 10 pure-text upstream patches under `patches/build73/` (`0` Apple/OPPO binaries in repo; legacy Build #72, Build #70, Build #69, Build #51.7, Build #51.3 & Build #50 remain archived at `patches/build72/`, `patches/build70/`, `patches/build69/`, `patches/build51_7/`, `patches/build51_3/` & `patches/build50/`; see [references/BUILD_FROM_SOURCE.md](./references/BUILD_FROM_SOURCE.md) for the full 6-step local build, 4K signing, and `gpuprobe=215` / `usbcon` checklist):
 
 1. **Verify patch integrity & zero-binary hygiene offline** ([apply_build50_patches.py](./scripts/apply_build50_patches.py)):
    ```bash
@@ -177,7 +177,7 @@ Use to completely undo `p17` and remove `iPadOS 27` from SuperFb without touchin
 
 Load only the reference file needed for the current question:
 
-- **Build #72 (`b72`) pure-source build, 10 pinned patches, 4K signing & boot-arg/usbcon guide**: [references/BUILD_FROM_SOURCE.md](./references/BUILD_FROM_SOURCE.md)
+- **Build #73 (`b73`) pure-source build, 10 pinned patches, 4K signing & boot-arg/usbcon guide**: [references/BUILD_FROM_SOURCE.md](./references/BUILD_FROM_SOURCE.md)
 - **0→1 local asset extraction & zero-binary compliance guide**: [references/asset-extraction.md](./references/asset-extraction.md)
 - **Hard safety boundaries & copyright rules**: [references/safety-redlines.md](./references/safety-redlines.md)
 - **LUN0/LUN4 layout, 256G vs 512G math, 4K alignment, `DRID v2` binary spec**: [references/dualboot-architecture.md](./references/dualboot-architecture.md)

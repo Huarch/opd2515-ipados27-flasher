@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify, dry-run, clone, and atomically apply the Build #72 (or archived Build #70 / #69 / #51.7 / #51.3 / #50) pure-text patchset.
+"""Verify, dry-run, clone, and atomically apply the Build #73 (or archived Build #72 / #70 / #69 / #51.7 / #51.3 / #50) pure-text patchset.
 
 Strictly host-side and Python 3.9+ stdlib-only: never touches any connected device,
 never downloads Apple IPSWs or OPPO/Qualcomm firmware blobs, and verifies all patch
@@ -42,7 +42,7 @@ EXIT_USAGE = 2
 EXIT_SAFETY = 3
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_MANIFEST = SCRIPT_DIR.parents[2] / "patches" / "build72" / "manifest.json"
+DEFAULT_MANIFEST = SCRIPT_DIR.parents[2] / "patches" / "build73" / "manifest.json"
 
 BINARY_PATCH_RE = re.compile(
     r"^(?:GIT binary patch|Binary files .* differ)$", re.MULTILINE

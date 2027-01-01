@@ -469,11 +469,20 @@ class TestSetupDualbootP17(unittest.TestCase):
         args_lines = re.findall(r'^args\s*=\s*"([^"]+)"', text, flags=re.MULTILINE)
         self.assertEqual(len(args_lines), 2)
         for args_val in args_lines:
+            self.assertEqual(len(args_val.encode("utf-8")), 816)
             self.assertLess(len(args_val.encode("utf-8")), 1020)
             self.assertIn("awdl=1", args_val.split())
             self.assertIn("fb-bgra=1", args_val.split())
             self.assertIn("tu-cb=0", args_val.split())
+            self.assertIn("dpu-vrr=1", args_val.split())
             self.assertNotIn("fb-10bit=1", args_val.split())
+            for promoted in (
+                "offline-mobile-graphics-load=1",
+                "offline-mobile-graphics-client=1",
+                "owner-staged-apps=1",
+                "owner-dataprotect=1",
+            ):
+                self.assertNotIn(promoted, args_val.split())
 
     def test_drid_v2_format_crc_and_uniqueness_across_calls(self):
         rec1 = setup_p17.generate_unique_drid_v2()
@@ -2204,19 +2213,20 @@ class TestApplyBuild50Patches(unittest.TestCase):
             rc = apply_b50.main(argv)
         return rc, json.loads(buf.getvalue())
 
-    def test_verify_only_real_build72_and_archived_manifests(self):
-        # Default manifest is Build #72 (`patches/build72/manifest.json`, 10 pure-text patches)
+    def test_verify_only_real_build73_and_archived_manifests(self):
+        # Default manifest is Build #73 (`patches/build73/manifest.json`, 10 pure-text patches)
         rc, res = self._run_main_json(["--verify-only", "--json"])
         self.assertEqual(rc, apply_b50.EXIT_OK, res)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["build_id"], "b72")
+        self.assertEqual(res["build_id"], "b73")
         self.assertEqual(len(res["patches"]), 10)
         for rec in res["patches"]:
             self.assertTrue(rec["verified"], rec)
             self.assertEqual(rec["actual_sha256"], rec["expected_sha256"])
 
-        # Archived Build #70, #69, #51.7, #51.3, and #50 manifests remain explicitly verifiable via --manifest
+        # Archived Build #72, #70, #69, #51.7, #51.3, and #50 manifests remain explicitly verifiable via --manifest
         for rel_dir, expected_id, expected_count in (
+            ("build72", "b72", 10),
             ("build70", "b70", 10),
             ("build69", "b69", 10),
             ("build51_7", "b51_7-39367ec1", 6),
@@ -2449,6 +2459,8 @@ class TestPrivatePersonalBuildWorkflow(unittest.TestCase):
             res = subprocess.run(["bash", "-n"], input=sanitized, text=True, capture_output=True)
             self.assertEqual(res.returncode, 0, f"bash -n failed on run block #{idx}: {res.stderr}")
 
+        self.assertIn("bbr.prune_job_launch_events(", text)
+
         py_heredocs = self._extract_python_heredocs(blocks)
         self.assertGreaterEqual(len(py_heredocs), 5)
         for idx, py_src in enumerate(py_heredocs):
@@ -2457,6 +2469,8 @@ class TestPrivatePersonalBuildWorkflow(unittest.TestCase):
     def test_workflow_firmware_auto_pinner_and_profile_toml_generator_execute_cleanly(self):
         text = self.WORKFLOW_PATH.read_text(encoding="utf-8")
         blocks = self._extract_run_blocks(text)
+        self.assertIn("bbr.prune_job_launch_events(", text)
+
         py_heredocs = self._extract_python_heredocs(blocks)
 
         fw_pinner_src = next(s for s in py_heredocs if "REQUIRED_FIRMWARE" in s)
@@ -2520,8 +2534,8 @@ class TestPrivatePersonalBuildWorkflow(unittest.TestCase):
             )
             self.assertNotEqual(res_bad.returncode, 0)
 
-            # Test both boot_profile='appstore' and boot_profile='perf' TOML generation (< 1020 B)
-            for profile, expect_extra in (("appstore", True), ("perf", False)):
+            # Test both boot_profile='appstore' (914 B) and boot_profile='perf' (816 B) TOML generation (< 1020 B)
+            for profile, expect_extra, expected_bytes in (("appstore", True, 914), ("perf", False, 816)):
                 out_toml = base / f"unixnu-{profile}.toml"
                 res_toml = subprocess.run(
                     [sys.executable, "-c", toml_gen_src, str(REPO_ROOT), profile, str(out_toml)],
@@ -2536,10 +2550,11 @@ class TestPrivatePersonalBuildWorkflow(unittest.TestCase):
                 self.assertTrue(ok2, errs2)
                 for m in re.finditer(r'^\s*args\s*=\s*"([^"]*)"', generated, flags=re.M):
                     arg_str = m.group(1)
+                    self.assertEqual(len(arg_str.encode("utf-8")), expected_bytes)
                     self.assertLess(len(arg_str.encode("utf-8")), 1020)
+                    self.assertIn("dpu-vrr=1", arg_str.split())
                     if expect_extra:
                         self.assertIn("ios-store-compat=1", arg_str)
-                        self.assertIn("dpu-vrr=1", arg_str)
                     else:
                         self.assertNotIn("ios-store-compat=1", arg_str)
 

@@ -14,7 +14,7 @@ name: Private Personal Build (iPadOS 27)
 # - Hard-refuses to run on ANY public repository (verifies BOTH the event payload
 #   and live GitHub API `.private == true`).
 # - Zero Apple, OPPO, or Qualcomm binaries are stored in Git:
-#   * Pulls & applies the repo's default pure-text patchset (`patches/build72/` today)
+#   * Pulls & applies the repo's default pure-text patchset (`patches/build73/` today)
 #     on top of pinned upstream open-source repositories.
 #   * Reads YOUR OWN OPD2515 device firmware archive (extracted read-only from your
 #     own rooted tablet via `extract_vendor_fw.py --mode build`) from a private
@@ -445,7 +445,7 @@ jobs:
           IPSW_DIR="${UNIXNU}/out/ipsw/24A446"
           mkdir -p "${RT}"
 
-          # 1. Build Data seed (data-${DATA_GIB}g.dbr), 66-patch Mesa Turnip, Rust AdrenoMetal bridge,
+          # 1. Build Data seed (data-${DATA_GIB}g.dbr), 67-patch Mesa Turnip, Rust AdrenoMetal bridge,
           #    4K-signed NativeAdrenoMetal.bundle, wallpapers, AppSync, Cryptex1,AppOS, and owner-trust.bundle.
           python3 - "${UNIXNU}" "${WS}" "${RT}" "${DATA_GIB}" <<'PY'
           import json
@@ -552,9 +552,11 @@ jobs:
           mv "${RT}/owner-trust.next.bundle" "${RT}/owner-trust.bundle"
           rm -rf "${RUNNER_TEMP}/opd-bt-stage"
 
-          # 4. Seed `xpc/launchd.plist` from 24A446 OS DMG and stage `opd-debugd` (enables OPDControl 127.0.0.1:2727
-          #    0-button Android reboot, built-in Store 1-tap IPA installer, audio EQ, and ProMotion/TrueTone controls)
+          # 4. Seed `xpc/launchd.plist` from 24A446 OS DMG (applying Build #73 `prune_job_launch_events`
+          #    on `com.apple.biomed` and `com.apple.searchd`) and stage `opd-debugd` (enables OPDControl
+          #    127.0.0.1:2727 0-button Android reboot, built-in Store 1-tap IPA installer, audio EQ, and ProMotion/TrueTone controls)
           python3 - "${UNIXNU}" "${OS_DMG}" "${RT}" <<'PY'
+          import importlib.util
           import pathlib
           import plistlib
           import shutil
@@ -567,6 +569,10 @@ jobs:
           rt = pathlib.Path(sys.argv[3]).resolve()
           addon = rt / "appsync-addon.bin"
 
+          spec = importlib.util.spec_from_file_location("build_boot_runtime", unixnu / "scripts/build-boot-runtime.py")
+          bbr = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(bbr)
+
           with tempfile.TemporaryDirectory(prefix="opd-xpc-seed-") as td:
               work = pathlib.Path(td)
               mnt = work / "mnt"
@@ -577,12 +583,16 @@ jobs:
               dev = attached["system-entities"][0]["dev-entry"]
               try:
                   src_plist = mnt / "System/Library/xpc/launchd.plist"
-                  xpc_dir = work / "xpc"
-                  xpc_dir.mkdir()
-                  dst_plist = xpc_dir / "launchd.plist"
-                  shutil.copy2(src_plist, dst_plist)
+                  doc = plistlib.loads(src_plist.read_bytes())
               finally:
                   subprocess.run(["hdiutil", "detach", dev], check=True)
+
+              pruned = bbr.prune_job_launch_events(doc["LaunchDaemons"])
+              print(f"[xpc-seed] pruned LaunchEvents: {pruned}")
+              xpc_dir = work / "xpc"
+              xpc_dir.mkdir()
+              dst_plist = xpc_dir / "launchd.plist"
+              dst_plist.write_bytes(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY, sort_keys=False))
 
               dst_sig = dst_plist.with_suffix(".plist.sig")
               subprocess.run([
@@ -762,8 +772,11 @@ jobs:
           )
           if profile == "appstore":
               def _append(m: re.Match[str]) -> str:
-                  base_args = m.group(2).strip()
-                  merged = f"{base_args} {APPSTORE_EXTRA}"
+                  toks = m.group(2).strip().split()
+                  for extra_tok in APPSTORE_EXTRA.split():
+                      if extra_tok not in toks:
+                          toks.append(extra_tok)
+                  merged = " ".join(toks)
                   return f'{m.group(1)}"{merged}"'
               tpl, n = re.subn(r'^(\s*args\s*=\s*)"([^"]*)"', _append, tpl, flags=re.M)
               if n != 2:
